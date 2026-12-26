@@ -1294,14 +1294,26 @@
     let grossSales = 0, discounts = 0, salesReturns = 0, netSales = 0, totalUnitsSold = 0;
     let cogs = 0;
 
-    // Average cost per product from productions
-    const prodCostMap = {};
+    // Build Actual Production Cost maps: (1) per product + exact date, (2) cumulative weighted average per product
+    const prodCostByDate = {};
+    const prodCostAll = {};
     state.data.productions.forEach(b => {
       const k = b.productName;
-      if (!prodCostMap[k]) prodCostMap[k] = { qty: 0, cost: 0 };
-      prodCostMap[k].qty += num(b.saleableQty || b.qtyProduced);
-      prodCostMap[k].cost += num(b.totalProductionCost);
+      const saleable = Math.max(0, num(b.saleableQty || (num(b.qtyProduced) - num(b.wastage))));
+      const cost = num(b.totalProductionCost);
+      if (!prodCostAll[k]) prodCostAll[k] = { qty: 0, cost: 0 };
+      prodCostAll[k].qty += saleable;
+      prodCostAll[k].cost = round2(prodCostAll[k].cost + cost);
+
+      const dk = `${k}__${b.date}`;
+      if (!prodCostByDate[dk]) prodCostByDate[dk] = { qty: 0, cost: 0 };
+      prodCostByDate[dk].qty += saleable;
+      prodCostByDate[dk].cost = round2(prodCostByDate[dk].cost + cost);
     });
+
+    let cogsSourceLabel = 'No production batches yet';
+    let usedActualBatch = false;
+    let usedRecipeFallback = false;
 
     salesInRange.forEach(s => {
       grossSales = round2(grossSales + num(s.grossSales));
@@ -1311,13 +1323,32 @@
       (s.items || []).forEach(it => {
         totalUnitsSold += num(it.qty);
         const baseName = it.productName.replace(/\s*\((Cash|Online)[^)]*\)/i, '').trim();
-        let unitCost = num(it.unitCost);
-        if (!unitCost && prodCostMap[baseName] && prodCostMap[baseName].qty > 0) {
-          unitCost = prodCostMap[baseName].cost / prodCostMap[baseName].qty;
+        let unitCost = 0;
+
+        // Priority 1: Same-day Actual Production Batch Cost per Saleable Cup
+        const dk = `${baseName}__${s.date}`;
+        if (prodCostByDate[dk] && prodCostByDate[dk].qty > 0) {
+          unitCost = prodCostByDate[dk].cost / prodCostByDate[dk].qty;
+          usedActualBatch = true;
         }
+        // Priority 2: Cumulative Weighted Average Actual Production Cost per Saleable Cup
+        else if (prodCostAll[baseName] && prodCostAll[baseName].qty > 0) {
+          unitCost = prodCostAll[baseName].cost / prodCostAll[baseName].qty;
+          usedActualBatch = true;
+        }
+        // Priority 3: Fallback to saved recipe/item cost ONLY if zero production batches exist
+        else if (num(it.unitCost) > 0) {
+          unitCost = num(it.unitCost);
+          usedRecipeFallback = true;
+        }
+
         cogs = round2(cogs + num(it.qty) * unitCost);
       });
     });
+
+    if (usedActualBatch && !usedRecipeFallback) cogsSourceLabel = 'Actual Production Batches';
+    else if (usedActualBatch && usedRecipeFallback) cogsSourceLabel = 'Actual Batches + Recipe Fallback';
+    else if (usedRecipeFallback) cogsSourceLabel = 'Recipe Estimate (Add Production Batches for Actual Cost)';
 
     // Manual Sales Income / Refunds / Other Income in ledger
     const manualInRange = state.data.transactions.filter(t => inRange(t.date) && (t.sourceType === 'manual' || t.sourceType === 'sale_refund'));
@@ -1368,9 +1399,10 @@
     const grossProfit = round2(netSales - cogs);
     const netBusinessProfit = round2(grossProfit - operatingExpenses + otherIncome);
 
+    const avgCogsPerUnit = totalUnitsSold > 0 ? round2(cogs / totalUnitsSold) : 0;
     return {
       grossSales, discounts, salesReturns, netRevenue: netSales,
-      cogs, grossProfit, operatingExpenses, capitalExpenses, otherIncome,
+      cogs, avgCogsPerUnit, cogsSourceLabel, grossProfit, operatingExpenses, capitalExpenses, otherIncome,
       netBusinessProfit,
       materialPurchases, materialConsumption, productionCost, productionQty,
       totalUnitsSold, houseExpenses
@@ -2795,7 +2827,7 @@
     el.innerHTML = `
       <div class="card">
         <div class="card-header">
-          <div><div class="card-title">Recipes &amp; Product Costing</div><div class="card-subtitle">Updating a recipe preserves historical batch costs automatically</div></div>
+          <div><div class="card-title">Recipes &amp; Product Costing (Reference Estimator)</div><div class="card-subtitle">Use for target margin &amp; planning &mdash; Profit &amp; Loss automatically uses your actual daily Production Batch costs when batches are recorded</div></div>
           <button class="btn btn-primary btn-sm" id="addRecipeBtn">+ Create Recipe</button>
         </div>
         <div class="table-wrap">
@@ -3730,7 +3762,7 @@
                 <tr><td>Less: Discounts</td><td class="num text-red">(${fmtMoney(p.discounts)})</td></tr>
                 <tr><td>Less: Sales Returns / Refunds</td><td class="num text-red">(${fmtMoney(p.salesReturns)})</td></tr>
                 <tr style="background:var(--bg-subtle)"><td><strong>Net Business Revenue</strong></td><td class="num"><strong>${fmtMoney(p.netRevenue)}</strong></td></tr>
-                <tr><td>Less: Cost of Goods Sold (COGS — Sold Units Only)</td><td class="num text-red">(${fmtMoney(p.cogs)})</td></tr>
+                <tr><td>Less: Cost of Goods Sold (COGS &mdash; Sold Units Only)<div class="text-muted" style="font-size:11px">${p.totalUnitsSold} sold cups &times; ${fmtMoney(p.avgCogsPerUnit)}/cup &middot; Source: ${esc(p.cogsSourceLabel)}</div></td><td class="num text-red">(${fmtMoney(p.cogs)})</td></tr>
                 <tr style="background:var(--gold-100)"><td><strong>Gross Profit (${gmPct}% margin)</strong></td><td class="num"><strong>${fmtMoney(p.grossProfit)}</strong></td></tr>
                 <tr><td>Add: Other Business Income</td><td class="num text-green">${fmtMoney(p.otherIncome)}</td></tr>
                 <tr><td>Less: Operating Business Expenses</td><td class="num text-red">(${fmtMoney(p.operatingExpenses)})</td></tr>
