@@ -483,6 +483,8 @@
     @keyframes slideUp { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
 
     .line-item-row { display: grid; grid-template-columns: 2fr 1fr 1fr 1fr auto; gap: 8px; align-items: center; margin-bottom: 8px; }
+    .sale-line-hdr { display: grid; grid-template-columns: 2fr 0.85fr 0.95fr 0.9fr 1fr 30px; gap: 8px; font-size: 11px; font-weight: 700; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 5px; padding: 0 2px; }
+    .sale-line-row { display: grid; grid-template-columns: 2fr 0.85fr 0.95fr 0.9fr 1fr 30px; gap: 8px; align-items: center; margin-bottom: 8px; }
     .empty-state { text-align: center; padding: 40px 20px; color: var(--text-muted); }
     .empty-state h4 { color: var(--navy-900); margin-bottom: 6px; font-size: 15px; }
 
@@ -508,6 +510,8 @@
       .hero-spotlight-grid { grid-template-columns: 1fr 1fr; }
       .form-group.span-2 { grid-column: span 1; }
       .line-item-row { grid-template-columns: 1fr 1fr; }
+      .sale-line-hdr { display: none; }
+      .sale-line-row { grid-template-columns: 1fr 1fr; }
     }
     @media (max-width: 520px) {
       .hero-spotlight-grid { grid-template-columns: 1fr; }
@@ -786,7 +790,9 @@
       businessExpenses: [],
       dailyClosings: {},
       suppliers: [],
-      customers: []
+      customers: [],
+      finishedGoodsMeta: {},
+      cupWastageLog: []
     };
   }
 
@@ -884,7 +890,9 @@
       businessExpenses: Array.isArray(d.businessExpenses) ? d.businessExpenses : [],
       dailyClosings: d.dailyClosings && typeof d.dailyClosings === 'object' ? d.dailyClosings : {},
       suppliers: Array.isArray(d.suppliers) ? d.suppliers : [],
-      customers: Array.isArray(d.customers) ? d.customers : []
+      customers: Array.isArray(d.customers) ? d.customers : [],
+      finishedGoodsMeta: d.finishedGoodsMeta && typeof d.finishedGoodsMeta === 'object' ? d.finishedGoodsMeta : {},
+      cupWastageLog: Array.isArray(d.cupWastageLog) ? d.cupWastageLog : []
     };
   }
 
@@ -1117,30 +1125,87 @@
       if (rec.isLowStock) lowStockItems.push(rec);
     });
 
-    // Finished Goods Inventory (Unsold produced units)
+    // Finished Goods Inventory (Tiramisu Cups: Opening + Produced - Sold - Wastage = In Stock)
+    const fgMeta = state.data.finishedGoodsMeta || {};
+    const cupWasteLog = state.data.cupWastageLog || [];
     const prodByProduct = {};
+
+    // Seed from recipes & metadata so main products always appear
+    (state.data.recipes || []).forEach(r => {
+      if (r.productName && !prodByProduct[r.productName]) {
+        prodByProduct[r.productName] = { opening: 0, openingRate: 0, minCups: 5, produced: 0, batchWastage: 0, postWastage: 0, cost: 0, sold: 0 };
+      }
+    });
+    Object.keys(fgMeta).forEach(name => {
+      if (!prodByProduct[name]) {
+        prodByProduct[name] = { opening: 0, openingRate: 0, minCups: 5, produced: 0, batchWastage: 0, postWastage: 0, cost: 0, sold: 0 };
+      }
+    });
+
     state.data.productions.forEach(b => {
       const key = b.productName;
-      if (!prodByProduct[key]) prodByProduct[key] = { produced: 0, cost: 0, sold: 0 };
-      prodByProduct[key].produced += num(b.saleableQty || b.qtyProduced);
+      if (!prodByProduct[key]) prodByProduct[key] = { opening: 0, openingRate: 0, minCups: 5, produced: 0, batchWastage: 0, postWastage: 0, cost: 0, sold: 0 };
+      prodByProduct[key].produced += num(b.qtyProduced);
+      prodByProduct[key].batchWastage += num(b.wastage);
       prodByProduct[key].cost = round2(prodByProduct[key].cost + num(b.totalProductionCost));
     });
+
     state.data.sales.forEach(s => {
       (s.items || []).forEach(it => {
         const baseName = it.productName.replace(/\s*\((Cash|Online)[^)]*\)/i, '').trim();
-        if (!prodByProduct[baseName]) prodByProduct[baseName] = { produced: 0, cost: 0, sold: 0 };
+        if (!prodByProduct[baseName]) prodByProduct[baseName] = { opening: 0, openingRate: 0, minCups: 5, produced: 0, batchWastage: 0, postWastage: 0, cost: 0, sold: 0 };
         prodByProduct[baseName].sold += num(it.qty);
       });
     });
 
+    cupWasteLog.forEach(w => {
+      const key = w.productName;
+      if (!prodByProduct[key]) prodByProduct[key] = { opening: 0, openingRate: 0, minCups: 5, produced: 0, batchWastage: 0, postWastage: 0, cost: 0, sold: 0 };
+      prodByProduct[key].postWastage += num(w.qty);
+    });
+
     let finishedGoodsValuation = 0;
+    let totalCupsProduced = 0, totalCupsSold = 0, totalCupsWasted = 0, totalCupsInStock = 0, totalCupWastageValue = 0;
     const finishedGoodsList = [];
+
     Object.entries(prodByProduct).forEach(([productName, info]) => {
-      const avgUnitCost = info.produced > 0 ? round2(info.cost / info.produced) : 0;
-      const unsold = Math.max(0, round2(info.produced - info.sold));
-      const val = round2(unsold * avgUnitCost);
+      const meta = fgMeta[productName] || {};
+      const opening = num(meta.openingCups || 0);
+      const openingRate = num(meta.openingRate || 0);
+      const minCups = meta.minCups !== undefined ? num(meta.minCups) : 5;
+      const totalWastage = round2(info.batchWastage + info.postWastage);
+      const saleableProduced = Math.max(0, info.produced - info.batchWastage);
+      const denom = opening + saleableProduced;
+      const totalCostPool = opening * openingRate + info.cost;
+      const avgUnitCost = denom > 0 ? round2(totalCostPool / denom) : openingRate;
+      const inStock = round2(opening + info.produced - info.sold - totalWastage);
+      const val = round2(Math.max(0, inStock) * avgUnitCost);
+      const wasteVal = round2(totalWastage * avgUnitCost);
+
       finishedGoodsValuation = round2(finishedGoodsValuation + val);
-      finishedGoodsList.push({ productName, produced: info.produced, sold: info.sold, unsold, avgUnitCost, valuation: val });
+      totalCupsProduced = round2(totalCupsProduced + info.produced);
+      totalCupsSold = round2(totalCupsSold + info.sold);
+      totalCupsWasted = round2(totalCupsWasted + totalWastage);
+      totalCupsInStock = round2(totalCupsInStock + inStock);
+      totalCupWastageValue = round2(totalCupWastageValue + wasteVal);
+
+      finishedGoodsList.push({
+        productName,
+        opening,
+        openingRate,
+        minCups,
+        produced: info.produced,
+        sold: info.sold,
+        batchWastage: info.batchWastage,
+        postWastage: info.postWastage,
+        totalWastage,
+        unsold: inStock,
+        inStock,
+        avgUnitCost,
+        valuation: val,
+        wastageValue: wasteVal,
+        isLowStock: inStock <= minCups
+      });
     });
 
     return {
@@ -1151,7 +1216,8 @@
       totalInventoryValuation: round2(totalRawValuation + finishedGoodsValuation),
       totalMaterialConsumptionValue,
       lowStockItems,
-      finishedGoodsList
+      finishedGoodsList,
+      cupSummary: { totalCupsProduced, totalCupsSold, totalCupsWasted, totalCupsInStock, totalCupWastageValue }
     };
   }
 
@@ -1904,10 +1970,8 @@
                 <td>${t.isHistorical ? (t.verified ? '<span class="badge badge-green">Hist. Verified</span>' : '<span class="badge badge-amber">Hist. Import</span>') : '<span class="badge badge-gold">Active</span>'}</td>
                 ${withActions ? `
                   <td style="white-space:nowrap">
-                    ${t.sourceType === 'manual' ? `
-                      <button class="btn btn-outline btn-xs edit-txn-btn" data-id="${esc(t.id)}">Edit</button>
-                      <button class="btn btn-danger btn-xs del-txn-btn" data-id="${esc(t.id)}">Del</button>
-                    ` : `<span class="text-muted" style="font-size:11px">Managed in ${esc(t.sourceType)}</span>`}
+                    <button class="btn btn-outline btn-xs edit-txn-btn" data-id="${esc(t.id)}">Edit</button>
+                    <button class="btn btn-danger btn-xs del-txn-btn" data-id="${esc(t.id)}">Del</button>
                   </td>` : ''}
               </tr>
             `).join('')}
@@ -2009,16 +2073,46 @@
     document.querySelectorAll('.edit-txn-btn').forEach(btn => {
       btn.onclick = () => {
         const txn = state.data.transactions.find(t => t.id === btn.dataset.id);
-        if (txn) openManualTxnModal(txn);
+        if (!txn) return;
+        if (txn.sourceType === 'purchase') {
+          const p = state.data.purchases.find(x => x.id === txn.sourceId);
+          if (p) openPurchaseModal(p);
+        } else if (txn.sourceType === 'production') {
+          const b = state.data.productions.find(x => x.id === txn.sourceId);
+          if (b) openProductionModal(b);
+        } else if (txn.sourceType === 'sale') {
+          const s = state.data.sales.find(x => x.id === txn.sourceId);
+          if (s) openSaleModal(s);
+        } else if (txn.sourceType === 'business_expense') {
+          const e = state.data.businessExpenses.find(x => x.id === txn.sourceId);
+          if (e) openBusinessExpenseModal(e);
+        } else if (txn.sourceType === 'house_withdrawal') {
+          const h = state.data.houseExpenses.find(x => x.id === txn.sourceId);
+          if (h) openHouseExpenseModal(h);
+        } else {
+          openManualTxnModal(txn);
+        }
       };
     });
     document.querySelectorAll('.del-txn-btn').forEach(btn => {
       btn.onclick = () => {
         const txn = state.data.transactions.find(t => t.id === btn.dataset.id);
         if (!txn) return;
-        confirmAction('Delete Transaction?', `Delete <strong>${esc(txn.id)}</strong> (${fmtMoney(txn.amount)} — ${esc(txn.description)})? Its financial effect on account balances will be completely reversed.`, async () => {
-          state.data.transactions = state.data.transactions.filter(t => t.id !== txn.id);
-          logAudit('DELETE', 'Ledger', txn.id, `Deleted manual transaction ${txn.category} ${fmtMoney(txn.amount)}`, txn, null);
+        confirmAction('Delete Transaction?', `Delete <strong>${esc(txn.id)}</strong> (${fmtMoney(txn.amount)} — ${esc(txn.description)})? Its financial and stock effects will be completely reversed.`, async () => {
+          if (txn.sourceType === 'purchase') {
+            state.data.purchases = state.data.purchases.filter(x => x.id !== txn.sourceId);
+          } else if (txn.sourceType === 'production') {
+            state.data.productions = state.data.productions.filter(x => x.id !== txn.sourceId);
+          } else if (txn.sourceType === 'sale') {
+            state.data.sales = state.data.sales.filter(x => x.id !== txn.sourceId);
+          } else if (txn.sourceType === 'business_expense') {
+            state.data.businessExpenses = state.data.businessExpenses.filter(x => x.id !== txn.sourceId);
+          } else if (txn.sourceType === 'house_withdrawal') {
+            state.data.houseExpenses = state.data.houseExpenses.filter(x => x.id !== txn.sourceId);
+          } else {
+            state.data.transactions = state.data.transactions.filter(t => t.id !== txn.id);
+          }
+          logAudit('DELETE', 'Ledger', txn.id, `Deleted transaction ${txn.category} ${fmtMoney(txn.amount)}`, txn, null);
           await persistData();
           showToast('Transaction deleted and reversed.');
           renderCurrentView();
@@ -2126,6 +2220,7 @@
                   <td class="num ${p.pendingAmount > 0 ? 'text-red' : ''}">${fmtMoney(p.pendingAmount)}</td>
                   <td style="white-space:nowrap">
                     ${p.pendingAmount > 0 ? `<button class="btn btn-success btn-xs pay-pur-btn" data-id="${esc(p.id)}">Pay</button>` : ''}
+                    <button class="btn btn-outline btn-xs edit-pur-btn" data-id="${esc(p.id)}">Edit</button>
                     <button class="btn btn-danger btn-xs del-pur-btn" data-id="${esc(p.id)}">Del</button>
                   </td>
                 </tr>
@@ -2149,6 +2244,12 @@
     `;
 
     document.getElementById('newPurchaseBtn').onclick = () => openPurchaseModal();
+    document.querySelectorAll('.edit-pur-btn').forEach(btn => {
+      btn.onclick = () => {
+        const p = state.data.purchases.find(x => x.id === btn.dataset.id);
+        if (p) openPurchaseModal(p);
+      };
+    });
     document.querySelectorAll('.del-pur-btn').forEach(btn => {
       btn.onclick = () => {
         const p = state.data.purchases.find(x => x.id === btn.dataset.id);
@@ -2167,19 +2268,25 @@
     });
   }
 
-  function openPurchaseModal() {
+  function openPurchaseModal(existing) {
     const invOptions = state.data.inventory.map(i => `<option value="${esc(i.id)}" data-unit="${esc(i.unit)}">${esc(i.name)} (${esc(i.unit)})</option>`).join('');
-    const supOptions = state.data.suppliers.map(s => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('');
+    const supOptions = state.data.suppliers.map(s => `<option value="${esc(s.id)}" ${existing && existing.supplierId === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('');
+    const curAcct = existing ? (existing.paymentMode === 'Credit' || existing.account === 'None' ? 'Credit' : existing.account) : 'Cash';
 
     openModal(
-      'Record Material Purchase',
+      existing ? `Edit Material Purchase (${existing.invoiceNo || existing.id})` : 'Record Material Purchase',
       `<div class="form-grid" style="margin-bottom:14px">
-        <div class="form-group"><label>Purchase Date *</label><input type="date" id="purDate" value="${todayISO()}" /></div>
+        <div class="form-group"><label>Purchase Date *</label><input type="date" id="purDate" value="${esc(existing ? existing.date : todayISO())}" /></div>
         <div class="form-group"><label>Supplier</label><select id="purSup">${supOptions}<option value="__NEW__">+ Add New Supplier</option></select></div>
-        <div class="form-group" id="purNewSupWrap" style="display:none"><label>New Supplier Name</label><input type="text" id="purNewSupName" placeholder="e.g. Metro Cash & Carry" /></div>
-        <div class="form-group"><label>Invoice Number</label><input type="text" id="purInv" placeholder="INV-001" /></div>
-        <div class="form-group"><label>Payment Account *</label><select id="purAcct"><option value="Cash">Cash</option><option value="UPI">UPI</option><option value="Bank">Bank</option><option value="Credit">Credit (Unpaid)</option></select></div>
-        <div class="form-group"><label>Paid Amount (₹)</label><input type="number" step="0.01" min="0" id="purPaid" placeholder="Auto-filled = Total" /></div>
+        <div class="form-group" id="purNewSupWrap" style="display:${!state.data.suppliers.length ? 'flex' : 'none'}"><label>New Supplier Name</label><input type="text" id="purNewSupName" placeholder="e.g. Metro Cash & Carry" /></div>
+        <div class="form-group"><label>Invoice Number</label><input type="text" id="purInv" placeholder="INV-001" value="${esc(existing ? existing.invoiceNo : '')}" /></div>
+        <div class="form-group"><label>Payment Account *</label><select id="purAcct">
+          <option value="Cash" ${curAcct === 'Cash' ? 'selected' : ''}>Cash</option>
+          <option value="UPI" ${curAcct === 'UPI' ? 'selected' : ''}>UPI</option>
+          <option value="Bank" ${curAcct === 'Bank' ? 'selected' : ''}>Bank</option>
+          <option value="Credit" ${curAcct === 'Credit' ? 'selected' : ''}>Credit (Unpaid)</option>
+        </select></div>
+        <div class="form-group"><label>Paid Amount (₹)</label><input type="number" step="0.01" min="0" id="purPaid" value="${existing ? existing.paidAmount : ''}" placeholder="Auto-filled = Total" /></div>
       </div>
       <div style="margin-bottom:10px;display:flex;justify-content:space-between;align-items:center">
         <strong>Materials Purchased</strong>
@@ -2187,12 +2294,12 @@
       </div>
       <div id="purLinesContainer"></div>
       <div style="text-align:right;font-size:15px;font-weight:700;margin-top:8px">Total: <span id="purGrandTotal">₹0.00</span></div>
-      <div class="form-group" style="margin-top:10px"><label>Notes</label><textarea id="purNotes" rows="2"></textarea></div>`,
-      `<button class="btn btn-outline" id="purCancelBtn">Cancel</button><button class="btn btn-primary" id="purSaveBtn">Save Purchase &amp; Update Stock</button>`
+      <div class="form-group" style="margin-top:10px"><label>Notes</label><textarea id="purNotes" rows="2">${esc(existing ? existing.notes : '')}</textarea></div>`,
+      `<button class="btn btn-outline" id="purCancelBtn">Cancel</button><button class="btn btn-primary" id="purSaveBtn">${existing ? 'Update Purchase & Recalculate' : 'Save Purchase & Update Stock'}</button>`
     );
 
     const linesBox = document.getElementById('purLinesContainer');
-    const recalcTotal = () => {
+    const recalcTotal = (preservePaid = false) => {
       let tot = 0;
       linesBox.querySelectorAll('.line-item-row').forEach(row => {
         const q = num(row.querySelector('.pl-qty').value);
@@ -2202,32 +2309,41 @@
         tot = round2(tot + lineTot);
       });
       document.getElementById('purGrandTotal').textContent = fmtMoney(tot);
-      const acct = document.getElementById('purAcct').value;
-      document.getElementById('purPaid').value = acct === 'Credit' ? 0 : tot;
+      if (!preservePaid) {
+        const acct = document.getElementById('purAcct').value;
+        document.getElementById('purPaid').value = acct === 'Credit' ? 0 : tot;
+      }
     };
 
-    const addLine = () => {
+    const addLine = (item) => {
       const div = document.createElement('div');
       div.className = 'line-item-row';
       div.innerHTML = `
         <select class="pl-item">${invOptions}</select>
-        <input type="number" step="0.001" min="0.001" class="pl-qty" placeholder="Qty" value="1" />
-        <input type="number" step="0.01" min="0" class="pl-rate" placeholder="Rate ₹" value="0" />
-        <input type="number" class="pl-tot" readonly placeholder="Total" value="0" />
+        <input type="number" step="0.001" min="0.001" class="pl-qty" placeholder="Qty" value="${item ? item.qty : 1}" />
+        <input type="number" step="0.01" min="0" class="pl-rate" placeholder="Rate ₹" value="${item ? item.rate : 0}" />
+        <input type="number" class="pl-tot" readonly placeholder="Total" value="${item ? item.total : 0}" />
         <button type="button" class="btn btn-danger btn-xs pl-rm">&#10005;</button>
       `;
-      div.querySelector('.pl-qty').oninput = recalcTotal;
-      div.querySelector('.pl-rate').oninput = recalcTotal;
-      div.querySelector('.pl-rm').onclick = () => { div.remove(); recalcTotal(); };
+      if (item && item.itemId) div.querySelector('.pl-item').value = item.itemId;
+      div.querySelector('.pl-qty').oninput = () => recalcTotal(false);
+      div.querySelector('.pl-rate').oninput = () => recalcTotal(false);
+      div.querySelector('.pl-rm').onclick = () => { div.remove(); recalcTotal(false); };
       linesBox.appendChild(div);
     };
-    addLine();
 
-    document.getElementById('addPurRowBtn').onclick = addLine;
+    if (existing && existing.items && existing.items.length) {
+      existing.items.forEach(addLine);
+      recalcTotal(true);
+    } else {
+      addLine();
+    }
+
+    document.getElementById('addPurRowBtn').onclick = () => addLine();
     document.getElementById('purSup').onchange = (e) => {
       document.getElementById('purNewSupWrap').style.display = e.target.value === '__NEW__' ? 'flex' : 'none';
     };
-    document.getElementById('purAcct').onchange = recalcTotal;
+    document.getElementById('purAcct').onchange = () => recalcTotal(false);
     document.getElementById('purCancelBtn').onclick = closeModal;
 
     document.getElementById('purSaveBtn').onclick = async () => {
@@ -2265,19 +2381,36 @@
       const pendingAmount = round2(totalAmount - paidAmount);
       const now = new Date().toISOString();
 
-      const rec = {
-        id: uid('PUR'), date, supplierId: supId, supplierName: supName,
-        invoiceNo: document.getElementById('purInv').value.trim() || uid('INV'),
-        paymentMode: acctRaw, account: acctRaw === 'Credit' ? 'None' : acctRaw,
-        items, totalAmount, paidAmount, pendingAmount,
-        notes: document.getElementById('purNotes').value.trim(),
-        isHistorical: false, verified: true, createdAt: now, updatedAt: now
-      };
-      state.data.purchases.push(rec);
-      logAudit('ADD', 'Purchase', rec.id, `Recorded purchase ${rec.invoiceNo} from ${supName} for ${fmtMoney(totalAmount)}`, null, rec);
+      if (existing) {
+        const prev = { ...existing };
+        existing.date = date;
+        existing.supplierId = supId;
+        existing.supplierName = supName;
+        existing.invoiceNo = document.getElementById('purInv').value.trim() || existing.invoiceNo;
+        existing.paymentMode = acctRaw;
+        existing.account = acctRaw === 'Credit' ? 'None' : acctRaw;
+        existing.items = items;
+        existing.totalAmount = totalAmount;
+        existing.paidAmount = paidAmount;
+        existing.pendingAmount = pendingAmount;
+        existing.notes = document.getElementById('purNotes').value.trim();
+        existing.updatedAt = now;
+        logAudit('EDIT', 'Purchase', existing.id, `Updated purchase ${existing.invoiceNo} from ${supName} to ${fmtMoney(totalAmount)}`, prev, existing);
+      } else {
+        const rec = {
+          id: uid('PUR'), date, supplierId: supId, supplierName: supName,
+          invoiceNo: document.getElementById('purInv').value.trim() || uid('INV'),
+          paymentMode: acctRaw, account: acctRaw === 'Credit' ? 'None' : acctRaw,
+          items, totalAmount, paidAmount, pendingAmount,
+          notes: document.getElementById('purNotes').value.trim(),
+          isHistorical: false, verified: true, createdAt: now, updatedAt: now
+        };
+        state.data.purchases.push(rec);
+        logAudit('ADD', 'Purchase', rec.id, `Recorded purchase ${rec.invoiceNo} from ${supName} for ${fmtMoney(totalAmount)}`, null, rec);
+      }
       await persistData();
       closeModal();
-      showToast('Purchase recorded and inventory stock updated.');
+      showToast(existing ? 'Purchase updated & recalculated.' : 'Purchase recorded and inventory stock updated.');
       renderCurrentView();
     };
   }
@@ -2327,17 +2460,97 @@
   // ---------------- 11. INVENTORY MANAGEMENT ----------------
   function renderInventory(el) {
     const inv = computeInventoryMetrics();
+    const cs = inv.cupSummary;
+    const wasteLog = (state.data.cupWastageLog || []).slice().sort((a, b) => b.date.localeCompare(a.date));
+
     el.innerHTML = `
       <div class="kpi-grid">
-        <div class="kpi-card gold"><div class="kpi-label">Raw Material Valuation</div><div class="kpi-value">${fmtMoney(inv.totalRawValuation)}</div></div>
-        <div class="kpi-card blue"><div class="kpi-label">Unsold Finished Goods</div><div class="kpi-value">${fmtMoney(inv.finishedGoodsValuation)}</div></div>
-        <div class="kpi-card green"><div class="kpi-label">Total Inventory Asset</div><div class="kpi-value">${fmtMoney(inv.totalInventoryValuation)}</div></div>
-        <div class="kpi-card ${inv.lowStockItems.length ? 'red' : 'green'}"><div class="kpi-label">Reorder Alerts</div><div class="kpi-value">${inv.lowStockItems.length}</div></div>
+        <div class="kpi-card gold"><div class="kpi-label">Tiramisu Cups In Stock</div><div class="kpi-value">${cs.totalCupsInStock} cups</div><div class="kpi-meta">Valuation: ${fmtMoney(inv.finishedGoodsValuation)}</div></div>
+        <div class="kpi-card green"><div class="kpi-label">Total Cups Sold</div><div class="kpi-value">${cs.totalCupsSold} cups</div><div class="kpi-meta">Produced: ${cs.totalCupsProduced} cups</div></div>
+        <div class="kpi-card red"><div class="kpi-label">Total Cups Wasted</div><div class="kpi-value">${cs.totalCupsWasted} cups</div><div class="kpi-meta">Est. Loss: ${fmtMoney(cs.totalCupWastageValue)}</div></div>
+        <div class="kpi-card blue"><div class="kpi-label">Total Inventory Asset</div><div class="kpi-value">${fmtMoney(inv.totalInventoryValuation)}</div><div class="kpi-meta">Raw ${fmtMoney(inv.totalRawValuation)} + Cups ${fmtMoney(inv.finishedGoodsValuation)}</div></div>
       </div>
 
+      <!-- TIRAMISU CUPS (FINISHED GOODS) MANAGEMENT -->
       <div class="card">
         <div class="card-header">
-          <div><div class="card-title">Ingredients &amp; Packaging Inventory</div><div class="card-subtitle">Closing Stock = Opening Stock + Purchases − Consumption − Wastage</div></div>
+          <div>
+            <div class="card-title">Tiramisu Cups Stock Management (Finished Goods)</div>
+            <div class="card-subtitle">In Stock = Opening + Produced &minus; Sold &minus; Wasted (Batch + Post-Production Spoilage)</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn btn-danger btn-sm" id="addCupWastageBtn">+ Record Cup Wastage</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Tiramisu Product</th>
+                <th class="num">Opening</th>
+                <th class="num">Produced</th>
+                <th class="num">Sold</th>
+                <th class="num">Wasted</th>
+                <th class="num">In Stock</th>
+                <th class="num">Avg Cost / Cup</th>
+                <th class="num">Stock Value</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${inv.finishedGoodsList.length ? inv.finishedGoodsList.map(fg => `
+                <tr>
+                  <td><strong>${esc(fg.productName)}</strong></td>
+                  <td class="num">${fg.opening}</td>
+                  <td class="num text-green">${fg.produced}</td>
+                  <td class="num">${fg.sold}</td>
+                  <td class="num ${fg.totalWastage > 0 ? 'text-red' : ''}">
+                    ${fg.totalWastage}
+                    ${fg.totalWastage > 0 ? `<div class="text-muted" style="font-size:10.5px">Batch: ${fg.batchWastage} | Spoil: ${fg.postWastage}</div>` : ''}
+                  </td>
+                  <td class="num"><strong style="font-size:14px">${fg.inStock}</strong></td>
+                  <td class="num">${fmtMoney(fg.avgUnitCost)}</td>
+                  <td class="num"><strong>${fmtMoney(fg.valuation)}</strong></td>
+                  <td>${fg.inStock < 0 ? '<span class="badge badge-red">Negative</span>' : (fg.isLowStock ? '<span class="badge badge-amber">Low Stock</span>' : '<span class="badge badge-green">In Stock</span>')}</td>
+                  <td style="white-space:nowrap">
+                    <button class="btn btn-outline btn-xs edit-fg-btn" data-name="${esc(fg.productName)}">Edit Stock</button>
+                    <button class="btn btn-danger btn-xs quick-waste-btn" data-name="${esc(fg.productName)}">+ Waste</button>
+                  </td>
+                </tr>
+              `).join('') : '<tr><td colspan="10" class="text-muted" style="text-align:center">No Tiramisu products found. Add a recipe or production batch first.</td></tr>'}
+            </tbody>
+          </table>
+        </div>
+
+        <div style="margin-top:16px">
+          <div style="font-size:13px;font-weight:700;color:var(--navy-900);margin-bottom:8px">Cup Wastage / Spoilage Log (${wasteLog.length})</div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Date</th><th>Product</th><th class="num">Wasted Cups</th><th>Reason / Notes</th><th>Actions</th></tr></thead>
+              <tbody>
+                ${wasteLog.length ? wasteLog.map(w => `
+                  <tr>
+                    <td style="white-space:nowrap">${fmtDate(w.date)}</td>
+                    <td><strong>${esc(w.productName)}</strong></td>
+                    <td class="num text-red"><strong>${w.qty} cups</strong></td>
+                    <td>${esc(w.reason || '-')}${w.notes ? `<div class="text-muted" style="font-size:11px">${esc(w.notes)}</div>` : ''}</td>
+                    <td style="white-space:nowrap">
+                      <button class="btn btn-outline btn-xs edit-cw-btn" data-id="${esc(w.id)}">Edit</button>
+                      <button class="btn btn-danger btn-xs del-cw-btn" data-id="${esc(w.id)}">Del</button>
+                    </td>
+                  </tr>
+                `).join('') : '<tr><td colspan="5" class="text-muted" style="text-align:center">No post-production cup wastage recorded.</td></tr>'}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- RAW MATERIALS & PACKAGING INVENTORY -->
+      <div class="card">
+        <div class="card-header">
+          <div><div class="card-title">Ingredients &amp; Packaging Inventory</div><div class="card-subtitle">Closing Stock = Opening Stock + Purchases &minus; Consumption &minus; Wastage</div></div>
           <button class="btn btn-primary btn-sm" id="addInvItemBtn">+ Add Inventory Item</button>
         </div>
         <div class="table-wrap">
@@ -2357,7 +2570,8 @@
                   <td class="num"><strong>${fmtMoney(i.valuation)}</strong></td>
                   <td>${i.closingStock < 0 ? '<span class="badge badge-red">Negative</span>' : (i.isLowStock ? '<span class="badge badge-amber">Reorder</span>' : '<span class="badge badge-green">OK</span>')}</td>
                   <td style="white-space:nowrap">
-                    <button class="btn btn-outline btn-xs edit-inv-btn" data-id="${esc(i.id)}">Adjust</button>
+                    <button class="btn btn-outline btn-xs edit-inv-btn" data-id="${esc(i.id)}">Edit</button>
+                    <button class="btn btn-danger btn-xs del-inv-btn" data-id="${esc(i.id)}">Del</button>
                   </td>
                 </tr>
               `).join('')}
@@ -2365,28 +2579,34 @@
           </table>
         </div>
       </div>
-
-      <div class="card">
-        <div class="card-header"><div class="card-title">Finished Goods Inventory (Unsold Units)</div><span class="card-subtitle">Unsold finished goods remain Inventory Assets and are not counted in COGS</span></div>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Product</th><th class="num">Produced (Saleable)</th><th class="num">Sold</th><th class="num">Unsold Stock</th><th class="num">Avg Cost / Unit</th><th class="num">Asset Valuation</th></tr></thead>
-            <tbody>
-              ${inv.finishedGoodsList.length ? inv.finishedGoodsList.map(fg => `
-                <tr>
-                  <td><strong>${esc(fg.productName)}</strong></td>
-                  <td class="num">${fg.produced}</td>
-                  <td class="num">${fg.sold}</td>
-                  <td class="num"><strong>${fg.unsold}</strong></td>
-                  <td class="num">${fmtMoney(fg.avgUnitCost)}</td>
-                  <td class="num"><strong>${fmtMoney(fg.valuation)}</strong></td>
-                </tr>
-              `).join('') : '<tr><td colspan="6" class="text-muted" style="text-align:center">No finished goods recorded yet.</td></tr>'}
-            </tbody>
-          </table>
-        </div>
-      </div>
     `;
+
+    document.getElementById('addCupWastageBtn').onclick = () => openCupWastageModal();
+    document.querySelectorAll('.quick-waste-btn').forEach(btn => {
+      btn.onclick = () => openCupWastageModal(null, btn.dataset.name);
+    });
+    document.querySelectorAll('.edit-fg-btn').forEach(btn => {
+      btn.onclick = () => openFinishedGoodsAdjustModal(btn.dataset.name);
+    });
+    document.querySelectorAll('.edit-cw-btn').forEach(btn => {
+      btn.onclick = () => {
+        const w = (state.data.cupWastageLog || []).find(x => x.id === btn.dataset.id);
+        if (w) openCupWastageModal(w);
+      };
+    });
+    document.querySelectorAll('.del-cw-btn').forEach(btn => {
+      btn.onclick = () => {
+        const w = (state.data.cupWastageLog || []).find(x => x.id === btn.dataset.id);
+        if (!w) return;
+        confirmAction('Delete Cup Wastage Entry?', `Delete wastage entry of <strong>${w.qty} cups</strong> (${esc(w.productName)}) on ${fmtDate(w.date)}? Those cups will be added back to stock.`, async () => {
+          state.data.cupWastageLog = (state.data.cupWastageLog || []).filter(x => x.id !== w.id);
+          logAudit('DELETE', 'CupWastage', w.id, `Deleted cup wastage (${w.qty} cups of ${w.productName})`, w, null);
+          await persistData();
+          showToast('Cup wastage entry deleted & stock restored.');
+          renderCurrentView();
+        }, 'Delete & Restore');
+      };
+    });
 
     document.getElementById('addInvItemBtn').onclick = () => openInventoryItemModal();
     document.querySelectorAll('.edit-inv-btn').forEach(btn => {
@@ -2395,6 +2615,105 @@
         if (item) openInventoryItemModal(item);
       };
     });
+    document.querySelectorAll('.del-inv-btn').forEach(btn => {
+      btn.onclick = () => {
+        const item = state.data.inventory.find(x => x.id === btn.dataset.id);
+        if (!item) return;
+        confirmAction('Delete Inventory Item?', `Delete <strong>${esc(item.name)}</strong> from inventory?`, async () => {
+          state.data.inventory = state.data.inventory.filter(x => x.id !== item.id);
+          logAudit('DELETE', 'Inventory', item.id, `Deleted inventory item ${item.name}`, item, null);
+          await persistData();
+          showToast('Inventory item deleted.');
+          renderCurrentView();
+        }, 'Delete');
+      };
+    });
+  }
+
+  function openFinishedGoodsAdjustModal(productName) {
+    const meta = (state.data.finishedGoodsMeta && state.data.finishedGoodsMeta[productName]) || { openingCups: 0, openingRate: 0, minCups: 5 };
+    openModal(`Edit Cup Stock Settings — ${productName}`, `
+      <div class="form-grid">
+        <div class="form-group"><label>Opening Stock (Cups)</label><input type="number" min="0" step="1" id="fgOpen" value="${meta.openingCups || 0}" /></div>
+        <div class="form-group"><label>Opening Cost / Cup (₹)</label><input type="number" min="0" step="0.01" id="fgRate" value="${meta.openingRate || 0}" /></div>
+        <div class="form-group"><label>Minimum Stock Alert (Cups)</label><input type="number" min="0" step="1" id="fgMin" value="${meta.minCups !== undefined ? meta.minCups : 5}" /></div>
+      </div>`,
+      `<button class="btn btn-outline" id="fgCancel">Cancel</button><button class="btn btn-primary" id="fgSave">Save Stock Settings</button>`
+    );
+    document.getElementById('fgCancel').onclick = closeModal;
+    document.getElementById('fgSave').onclick = async () => {
+      if (!state.data.finishedGoodsMeta) state.data.finishedGoodsMeta = {};
+      state.data.finishedGoodsMeta[productName] = {
+        openingCups: Math.max(0, num(document.getElementById('fgOpen').value)),
+        openingRate: Math.max(0, round2(num(document.getElementById('fgRate').value))),
+        minCups: Math.max(0, num(document.getElementById('fgMin').value))
+      };
+      logAudit('EDIT', 'FinishedGoods', productName, `Updated cup opening/min stock for ${productName}`);
+      await persistData();
+      closeModal();
+      showToast('Tiramisu cup stock settings updated.');
+      renderCurrentView();
+    };
+  }
+
+  function openCupWastageModal(existing, preselectedProduct) {
+    const inv = computeInventoryMetrics();
+    const productNames = Array.from(new Set([
+      ...inv.finishedGoodsList.map(x => x.productName),
+      ...(state.data.recipes || []).map(r => r.productName),
+      'Classic Tiramisu Cup'
+    ]));
+    const selectedProd = existing ? existing.productName : (preselectedProduct || productNames[0]);
+    const reasons = ['Expired / Spoiled', 'Damaged / Spilled', 'Quality Reject', 'Free Sample / Tasting', 'Other'];
+
+    openModal(existing ? `Edit Cup Wastage (${existing.id})` : 'Record Tiramisu Cup Wastage', `
+      <div class="form-grid">
+        <div class="form-group"><label>Date *</label><input type="date" id="cwDate" value="${esc(existing ? existing.date : todayISO())}" /></div>
+        <div class="form-group"><label>Tiramisu Product *</label><select id="cwProd">${productNames.map(p => `<option value="${esc(p)}" ${p === selectedProd ? 'selected' : ''}>${esc(p)}</option>`).join('')}</select></div>
+        <div class="form-group"><label>Wasted Cups (Qty) *</label><input type="number" min="1" step="1" id="cwQty" value="${existing ? existing.qty : 1}" /></div>
+        <div class="form-group"><label>Reason</label><select id="cwReason">${reasons.map(r => `<option value="${esc(r)}" ${existing && existing.reason === r ? 'selected' : ''}>${esc(r)}</option>`).join('')}</select></div>
+        <div class="form-group span-full"><label>Notes</label><textarea id="cwNotes" rows="2" placeholder="Optional remarks...">${esc(existing ? existing.notes : '')}</textarea></div>
+      </div>`,
+      `<button class="btn btn-outline" id="cwCancel">Cancel</button><button class="btn btn-danger" id="cwSave">${existing ? 'Update Wastage' : 'Save Cup Wastage'}</button>`
+    );
+
+    document.getElementById('cwCancel').onclick = closeModal;
+    document.getElementById('cwSave').onclick = async () => {
+      const date = document.getElementById('cwDate').value;
+      const productName = document.getElementById('cwProd').value;
+      const qty = Math.round(num(document.getElementById('cwQty').value));
+      const reason = document.getElementById('cwReason').value;
+      const notes = document.getElementById('cwNotes').value.trim();
+      if (!date || qty <= 0) { showToast('Enter valid date and wasted cups > 0.', 'error'); return; }
+
+      const doSave = async () => {
+        if (!state.data.cupWastageLog) state.data.cupWastageLog = [];
+        const now = new Date().toISOString();
+        if (existing) {
+          const prev = { ...existing };
+          existing.date = date; existing.productName = productName; existing.qty = qty;
+          existing.reason = reason; existing.notes = notes; existing.updatedAt = now;
+          logAudit('EDIT', 'CupWastage', existing.id, `Updated cup wastage to ${qty} cups (${productName})`, prev, existing);
+        } else {
+          const rec = { id: uid('WST'), date, productName, qty, reason, notes, createdAt: now, updatedAt: now };
+          state.data.cupWastageLog.push(rec);
+          logAudit('ADD', 'CupWastage', rec.id, `Recorded ${qty} wasted cups of ${productName} (${reason})`, null, rec);
+        }
+        await persistData();
+        closeModal();
+        showToast(existing ? 'Cup wastage updated.' : 'Cup wastage recorded & stock updated.');
+        renderCurrentView();
+      };
+
+      // Negative stock check
+      const fg = inv.finishedGoodsList.find(x => x.productName === productName);
+      const currentInStock = fg ? fg.inStock + (existing && existing.productName === productName ? existing.qty : 0) : 0;
+      if (currentInStock - qty < 0) {
+        confirmAction('Negative Cup Stock Warning', `Recording <strong>${qty} wasted cups</strong> will take <strong>${esc(productName)}</strong> stock to <strong>${currentInStock - qty} cups</strong>. Proceed anyway?`, doSave, 'Proceed Anyway');
+      } else {
+        await doSave();
+      }
+    };
   }
 
   function openInventoryItemModal(existing) {
@@ -2626,7 +2945,7 @@
                   <td class="num"><strong>${fmtMoney(b.totalProductionCost)}</strong></td>
                   <td class="num">${fmtMoney(b.calculatedCostPerUnit || b.recordedCostPerUnit)}${b.isHistorical && b.recordedCostPerUnit && b.recordedCostPerUnit !== b.calculatedCostPerUnit ? `<div class="text-amber" style="font-size:11px">Rec: ${fmtMoney(b.recordedCostPerUnit)}</div>` : ''}</td>
                   <td style="max-width:260px;font-size:12px">${b.discrepancyNote && !b.verified ? `<span class="text-amber">&#9888; ${esc(b.discrepancyNote)}</span>` : esc(b.notes || '-')}</td>
-                  <td><button class="btn btn-danger btn-xs del-prod-btn" data-id="${esc(b.id)}">Del</button></td>
+                  <td style="white-space:nowrap"><button class="btn btn-outline btn-xs edit-prod-btn" data-id="${esc(b.id)}">Edit</button> <button class="btn btn-danger btn-xs del-prod-btn" data-id="${esc(b.id)}">Del</button></td>
                 </tr>
               `).join('')}
             </tbody>
@@ -2635,6 +2954,12 @@
       </div>
     `;
     document.getElementById('addProdBtn').onclick = () => openProductionModal();
+    document.querySelectorAll('.edit-prod-btn').forEach(btn => {
+      btn.onclick = () => {
+        const b = state.data.productions.find(x => x.id === btn.dataset.id);
+        if (b) openProductionModal(b);
+      };
+    });
     document.querySelectorAll('.del-prod-btn').forEach(btn => {
       btn.onclick = () => {
         const b = state.data.productions.find(x => x.id === btn.dataset.id);
@@ -2650,24 +2975,24 @@
     });
   }
 
-  function openProductionModal() {
-    const rcpOpts = state.data.recipes.map(r => `<option value="${esc(r.id)}">${esc(r.productName)} (${esc(r.recipeName)})</option>`).join('');
+  function openProductionModal(existing) {
+    const rcpOpts = state.data.recipes.map(r => `<option value="${esc(r.id)}" ${existing && existing.recipeId === r.id ? 'selected' : ''}>${esc(r.productName)} (${esc(r.recipeName)})</option>`).join('');
     openModal(
-      'Record Production Batch',
+      existing ? `Edit Production Batch (${existing.batchNo})` : 'Record Production Batch',
       `<div class="form-grid">
-        <div class="form-group"><label>Production Date *</label><input type="date" id="prDate" value="${todayISO()}" /></div>
-        <div class="form-group"><label>Batch Number</label><input type="text" id="prBatch" value="B-${todayISO().replace(/-/g,'')}-${state.data.productions.length+1}" /></div>
+        <div class="form-group"><label>Production Date *</label><input type="date" id="prDate" value="${esc(existing ? existing.date : todayISO())}" /></div>
+        <div class="form-group"><label>Batch Number</label><input type="text" id="prBatch" value="${esc(existing ? existing.batchNo : 'B-' + todayISO().replace(/-/g,'') + '-' + (state.data.productions.length+1))}" /></div>
         <div class="form-group"><label>Recipe (Auto-calculates stock)</label><select id="prRcp"><option value="">Manual / No Recipe Deduction</option>${rcpOpts}</select></div>
-        <div class="form-group"><label>Product Name *</label><input type="text" id="prProd" value="${state.data.recipes[0] ? esc(state.data.recipes[0].productName) : 'Classic Tiramisu Cup'}" /></div>
-        <div class="form-group"><label>Quantity Produced *</label><input type="number" min="1" id="prQty" value="20" /></div>
-        <div class="form-group"><label>Wastage Units</label><input type="number" min="0" id="prWaste" value="0" /></div>
-        <div class="form-group"><label>Ingredient Cost (₹)</label><input type="number" step="0.01" min="0" id="prIngCost" value="0" /></div>
-        <div class="form-group"><label>Packaging Cost (₹)</label><input type="number" step="0.01" min="0" id="prPackCost" value="0" /></div>
-        <div class="form-group"><label>Labour / Other Direct Cost (₹)</label><input type="number" step="0.01" min="0" id="prOtherCost" value="0" /></div>
-        <div class="form-group span-full"><label>Notes</label><textarea id="prNotes" rows="2"></textarea></div>
+        <div class="form-group"><label>Product Name *</label><input type="text" id="prProd" value="${esc(existing ? existing.productName : (state.data.recipes[0] ? state.data.recipes[0].productName : 'Classic Tiramisu Cup'))}" /></div>
+        <div class="form-group"><label>Quantity Produced *</label><input type="number" min="1" id="prQty" value="${existing ? existing.qtyProduced : 20}" /></div>
+        <div class="form-group"><label>Wastage Units</label><input type="number" min="0" id="prWaste" value="${existing ? (existing.wastage || 0) : 0}" /></div>
+        <div class="form-group"><label>Ingredient Cost (₹)</label><input type="number" step="0.01" min="0" id="prIngCost" value="${existing ? existing.ingredientCost : 0}" /></div>
+        <div class="form-group"><label>Packaging Cost (₹)</label><input type="number" step="0.01" min="0" id="prPackCost" value="${existing ? existing.packagingCost : 0}" /></div>
+        <div class="form-group"><label>Labour / Other Direct Cost (₹)</label><input type="number" step="0.01" min="0" id="prOtherCost" value="${existing ? existing.otherDirectCost : 0}" /></div>
+        <div class="form-group span-full"><label>Notes</label><textarea id="prNotes" rows="2">${esc(existing ? existing.notes : '')}</textarea></div>
       </div>
       <div id="prSummaryBox" style="margin-top:10px;padding:10px;background:var(--bg-subtle);border-radius:8px;font-size:13px"></div>`,
-      `<button class="btn btn-outline" id="prCancel">Cancel</button><button class="btn btn-primary" id="prSave">Save Batch</button>`
+      `<button class="btn btn-outline" id="prCancel">Cancel</button><button class="btn btn-primary" id="prSave">${existing ? 'Update Batch' : 'Save Batch'}</button>`
     );
 
     const invMetrics = computeInventoryMetrics();
@@ -2721,10 +3046,12 @@
         (rcp.ingredients || []).forEach(i => {
           const reqQty = round2(num(i.qty) * mult);
           const invItem = invMetrics.byId[i.itemId];
+          const prevUsed = existing ? ((existing.ingredientsConsumed || []).find(x => x.itemId === i.itemId)?.qty || 0) : 0;
+          const avail = invItem ? round2(invItem.closingStock + prevUsed) : 0;
           const rate = invItem && invItem.avgRate > 0 ? invItem.avgRate : num(i.unitCost);
           ingredientsConsumed.push({ itemId: i.itemId, name: i.name, qty: reqQty, unit: i.unit, cost: round2(reqQty * rate) });
-          if (invItem && invItem.closingStock - reqQty < 0) {
-            shortfalls.push(`${i.name}: need ${reqQty} ${i.unit}, available ${invItem.closingStock} ${i.unit}`);
+          if (invItem && avail - reqQty < 0) {
+            shortfalls.push(`${i.name}: need ${reqQty} ${i.unit}, available ${avail} ${i.unit}`);
           }
         });
       }
@@ -2735,21 +3062,28 @@
         const otherDirectCost = round2(num(document.getElementById('prOtherCost').value));
         const totalProductionCost = round2(ingredientCost + packagingCost + otherDirectCost);
         const now = new Date().toISOString();
-        const rec = {
-          id: uid('PRD'), date, batchNo: document.getElementById('prBatch').value.trim() || uid('B'),
+        const payload = {
+          date, batchNo: document.getElementById('prBatch').value.trim() || uid('B'),
           productName, recipeId: rcp ? rcp.id : '', recipeName: rcp ? rcp.recipeName : 'Manual Batch',
           qtyProduced, wastage, saleableQty, ingredientsConsumed,
           ingredientCost, packagingCost, otherDirectCost, totalProductionCost,
           recordedCostPerUnit: round2(totalProductionCost / saleableQty),
           calculatedCostPerUnit: round2(totalProductionCost / saleableQty),
           notes: document.getElementById('prNotes').value.trim(),
-          isHistorical: false, verified: true, createdAt: now, updatedAt: now
+          updatedAt: now
         };
-        state.data.productions.push(rec);
-        logAudit('ADD', 'Production', rec.id, `Recorded batch ${rec.batchNo} (${qtyProduced} pcs, cost ${fmtMoney(totalProductionCost)})`, null, rec);
+        if (existing) {
+          const prev = { ...existing };
+          Object.assign(existing, payload);
+          logAudit('EDIT', 'Production', existing.id, `Updated batch ${existing.batchNo} (${qtyProduced} pcs, cost ${fmtMoney(totalProductionCost)})`, prev, existing);
+        } else {
+          const rec = { id: uid('PRD'), ...payload, isHistorical: false, verified: true, createdAt: now };
+          state.data.productions.push(rec);
+          logAudit('ADD', 'Production', rec.id, `Recorded batch ${rec.batchNo} (${qtyProduced} pcs, cost ${fmtMoney(totalProductionCost)})`, null, rec);
+        }
         await persistData();
         closeModal();
-        showToast('Production batch recorded.');
+        showToast(existing ? 'Production batch updated & recalculated.' : 'Production batch recorded.');
         renderCurrentView();
       };
 
@@ -2766,19 +3100,21 @@
     const pnl = computePnL();
     const totalCash = round2(state.data.sales.reduce((a, s) => a + num(s.cashCollection), 0));
     const totalUpi = round2(state.data.sales.reduce((a, s) => a + num(s.upiCollection), 0));
+    const totalCashUnits = state.data.sales.reduce((a, s) => a + (s.items || []).reduce((x, i) => x + num(i.cashQty !== undefined ? i.cashQty : (s.cashCollection > 0 && !s.upiCollection ? i.qty : 0)), 0), 0);
+    const totalUpiUnits = state.data.sales.reduce((a, s) => a + (s.items || []).reduce((x, i) => x + num(i.upiQty !== undefined ? i.upiQty : (s.upiCollection > 0 && !s.cashCollection ? i.qty : 0)), 0), 0);
     const avgSP = pnl.totalUnitsSold > 0 ? round2(pnl.netRevenue / pnl.totalUnitsSold) : 0;
 
     el.innerHTML = `
       <div class="kpi-grid">
-        <div class="kpi-card gold"><div class="kpi-label">Net Sales Revenue</div><div class="kpi-value">${fmtMoney(pnl.netRevenue)}</div><div class="kpi-meta">${pnl.totalUnitsSold} units sold</div></div>
-        <div class="kpi-card blue"><div class="kpi-label">Cash Collections</div><div class="kpi-value">${fmtMoney(totalCash)}</div></div>
-        <div class="kpi-card blue"><div class="kpi-label">UPI / Online Collections</div><div class="kpi-value">${fmtMoney(totalUpi)}</div></div>
+        <div class="kpi-card gold"><div class="kpi-label">Net Sales Revenue</div><div class="kpi-value">${fmtMoney(pnl.netRevenue)}</div><div class="kpi-meta">${pnl.totalUnitsSold} total units sold</div></div>
+        <div class="kpi-card blue"><div class="kpi-label">Cash Collections</div><div class="kpi-value">${fmtMoney(totalCash)}</div><div class="kpi-meta">${totalCashUnits} Cash units sold</div></div>
+        <div class="kpi-card blue"><div class="kpi-label">UPI / Online Collections</div><div class="kpi-value">${fmtMoney(totalUpi)}</div><div class="kpi-meta">${totalUpiUnits} Online units sold</div></div>
         <div class="kpi-card"><div class="kpi-label">Avg Selling Price</div><div class="kpi-value">${fmtMoney(avgSP)}</div><div class="kpi-meta">Returns: ${fmtMoney(pnl.salesReturns)}</div></div>
       </div>
 
       <div class="card">
         <div class="card-header">
-          <div><div class="card-title">Sales Register</div><div class="card-subtitle">Net Sales = Gross Sales − Discounts − Sales Returns (Revenue recognized once)</div></div>
+          <div><div class="card-title">Sales Register</div><div class="card-subtitle">Net Sales = Gross Sales &minus; Discounts &minus; Sales Returns (Separate Cash &amp; Online Unit Tracking)</div></div>
           <div style="display:flex;gap:8px">
             <button class="btn btn-primary btn-sm" id="addSaleBtn">+ Record Sale</button>
             <button class="btn btn-outline btn-sm" id="addRefundBtn">+ Sales Return / Refund</button>
@@ -2786,28 +3122,39 @@
         </div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Date</th><th>Ref</th><th>Products</th><th class="num">Gross</th><th class="num">Disc/Ret</th><th class="num">Net Sales</th><th class="num">Cash</th><th class="num">UPI</th><th>Notes</th><th>Actions</th></tr></thead>
+            <thead><tr><th>Date</th><th>Ref</th><th>Products (Cash / Online Units)</th><th class="num">Gross</th><th class="num">Disc/Ret</th><th class="num">Net Sales</th><th class="num">Cash</th><th class="num">UPI</th><th>Notes</th><th>Actions</th></tr></thead>
             <tbody>
-              ${state.data.sales.slice().sort((a,b)=>b.date.localeCompare(a.date)).map(s => `
+              ${state.data.sales.length ? state.data.sales.slice().sort((a,b)=>b.date.localeCompare(a.date)).map(s => `
                 <tr>
                   <td style="white-space:nowrap">${fmtDate(s.date)}</td>
                   <td><code style="font-size:11px">${esc(s.id)}</code> ${s.isHistorical ? '<span class="badge badge-amber">Hist</span>' : ''}</td>
-                  <td>${(s.items||[]).map(i => `${esc(i.productName)} × ${i.qty}`).join('<br>')}</td>
+                  <td>${(s.items||[]).map(i => {
+                    const splitTag = (i.cashQty !== undefined || i.upiQty !== undefined)
+                      ? ` <span class="text-muted" style="font-size:11px">(Cash: ${num(i.cashQty)}, Online: ${num(i.upiQty)})</span>`
+                      : '';
+                    return `<strong>${esc(i.productName)}</strong> &times; ${i.qty}${splitTag}`;
+                  }).join('<br>')}</td>
                   <td class="num">${fmtMoney(s.grossSales)}</td>
                   <td class="num">${fmtMoney(num(s.discount) + num(s.returns))}</td>
                   <td class="num"><strong>${fmtMoney(s.netSales)}</strong></td>
                   <td class="num">${fmtMoney(s.cashCollection)}</td>
                   <td class="num">${fmtMoney(s.upiCollection)}</td>
                   <td style="max-width:240px;font-size:12px">${s.discrepancyNote && !s.verified ? `<span class="text-amber">&#9888; ${esc(s.discrepancyNote)}</span>` : esc(s.notes || s.customerRef || '-')}</td>
-                  <td><button class="btn btn-danger btn-xs del-sale-btn" data-id="${esc(s.id)}">Del</button></td>
+                  <td style="white-space:nowrap"><button class="btn btn-outline btn-xs edit-sale-btn" data-id="${esc(s.id)}">Edit</button> <button class="btn btn-danger btn-xs del-sale-btn" data-id="${esc(s.id)}">Del</button></td>
                 </tr>
-              `).join('')}
+              `).join('') : '<tr><td colspan="10" style="text-align:center" class="text-muted">No sales recorded yet.</td></tr>'}
             </tbody>
           </table>
         </div>
       </div>
     `;
     document.getElementById('addSaleBtn').onclick = () => openSaleModal();
+    document.querySelectorAll('.edit-sale-btn').forEach(btn => {
+      btn.onclick = () => {
+        const s = state.data.sales.find(x => x.id === btn.dataset.id);
+        if (s) openSaleModal(s);
+      };
+    });
     document.getElementById('addRefundBtn').onclick = () => openManualTxnModal({
       id: null, date: todayISO(), category: 'Refund', amount: '', account: 'Cash', description: 'Customer Sales Return / Refund', refNo: '', notes: ''
     });
@@ -2826,84 +3173,149 @@
     });
   }
 
-  function openSaleModal() {
+  function openSaleModal(existing) {
     const prodOpts = state.data.recipes.map(r => `<option value="${esc(r.productName)}" data-price="${r.sellingPrice}" data-cost="${calcRecipeSummary(r).costPerCup}">${esc(r.productName)} (₹${r.sellingPrice})</option>`).join('');
     openModal(
-      'Record Sales Entry',
-      `<div class="form-grid" style="margin-bottom:12px">
-        <div class="form-group"><label>Sales Date *</label><input type="date" id="slDate" value="${todayISO()}" /></div>
-        <div class="form-group"><label>Customer / Order Ref</label><input type="text" id="slRef" placeholder="Optional" /></div>
+      existing ? `Edit Sales Entry (${existing.id})` : 'Record Sales Entry',
+      `<div class="form-grid" style="margin-bottom:14px">
+        <div class="form-group"><label>Sales Date *</label><input type="date" id="slDate" value="${esc(existing ? existing.date : todayISO())}" /></div>
+        <div class="form-group"><label>Customer / Order Ref</label><input type="text" id="slRef" placeholder="Optional" value="${esc(existing ? existing.customerRef : '')}" /></div>
       </div>
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><strong>Products Sold</strong><button type="button" class="btn btn-outline btn-xs" id="addSlRowBtn">+ Add Product</button></div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+        <strong>Products Sold (Separate Cash &amp; Online Units)</strong>
+        <button type="button" class="btn btn-outline btn-xs" id="addSlRowBtn">+ Add Product</button>
+      </div>
+      <div class="sale-line-hdr">
+        <div>Product</div><div>Cash Units</div><div>Online Units</div><div>Rate (₹)</div><div>Total (₹)</div><div></div>
+      </div>
       <div id="slLinesBox"></div>
+      <div id="slUnitSummary" style="margin-top:8px;padding:8px 12px;border-radius:8px;background:var(--bg-subtle);border:1px solid var(--border);font-size:12.5px;display:flex;gap:16px;flex-wrap:wrap">
+        <span>Cash Units: <strong id="slSumCashU">0</strong></span>
+        <span>Online Units: <strong id="slSumUpiU">0</strong></span>
+        <span>Total Units: <strong id="slSumTotU">0</strong></span>
+      </div>
       <div class="form-grid" style="margin-top:12px">
-        <div class="form-group"><label>Discount (₹)</label><input type="number" step="0.01" min="0" id="slDisc" value="0" /></div>
-        <div class="form-group"><label>Net Sales (₹)</label><input type="number" readonly id="slNet" value="0" /></div>
-        <div class="form-group"><label>Cash Collection (₹)</label><input type="number" step="0.01" min="0" id="slCash" value="0" /></div>
-        <div class="form-group"><label>UPI Collection (₹)</label><input type="number" step="0.01" min="0" id="slUpi" value="0" /></div>
-        <div class="form-group"><label>Other / Credit (₹)</label><input type="number" step="0.01" min="0" id="slOther" value="0" /></div>
-        <div class="form-group span-full"><label>Notes</label><textarea id="slNotes" rows="2"></textarea></div>
+        <div class="form-group"><label>Discount (₹)</label><input type="number" step="0.01" min="0" id="slDisc" value="${existing ? (existing.discount || 0) : 0}" /></div>
+        <div class="form-group"><label>Net Sales (₹)</label><input type="number" readonly id="slNet" value="${existing ? existing.netSales : 0}" /></div>
+        <div class="form-group"><label>Cash Collection (₹)</label><input type="number" step="0.01" min="0" id="slCash" value="${existing ? existing.cashCollection : 0}" /></div>
+        <div class="form-group"><label>UPI / Online Collection (₹)</label><input type="number" step="0.01" min="0" id="slUpi" value="${existing ? existing.upiCollection : 0}" /></div>
+        <div class="form-group"><label>Other / Credit (₹)</label><input type="number" step="0.01" min="0" id="slOther" value="${existing ? existing.otherCollection : 0}" /></div>
+        <div class="form-group span-full"><label>Notes</label><textarea id="slNotes" rows="2">${esc(existing ? existing.notes : '')}</textarea></div>
       </div>`,
-      `<button class="btn btn-outline" id="slCancel">Cancel</button><button class="btn btn-primary" id="slSave">Save Sale</button>`
+      `<button class="btn btn-outline" id="slCancel">Cancel</button><button class="btn btn-primary" id="slSave">${existing ? 'Update Sale' : 'Save Sale'}</button>`
     );
 
     const box = document.getElementById('slLinesBox');
-    const recalc = () => {
-      let gross = 0;
-      box.querySelectorAll('.line-item-row').forEach(r => {
-        const t = round2(num(r.querySelector('.sl-qty').value) * num(r.querySelector('.sl-price').value));
-        r.querySelector('.sl-tot').value = t;
-        gross = round2(gross + t);
+    const recalc = (preservePayments = false) => {
+      let gross = 0, cashGross = 0, upiGross = 0;
+      let sumCashU = 0, sumUpiU = 0;
+      box.querySelectorAll('.sale-line-row').forEach(r => {
+        const cq = Math.max(0, num(r.querySelector('.sl-cash-qty').value));
+        const uq = Math.max(0, num(r.querySelector('.sl-upi-qty').value));
+        const price = Math.max(0, num(r.querySelector('.sl-price').value));
+        const lineCash = round2(cq * price);
+        const lineUpi = round2(uq * price);
+        const lineTot = round2(lineCash + lineUpi);
+        r.querySelector('.sl-tot').value = lineTot;
+        gross = round2(gross + lineTot);
+        cashGross = round2(cashGross + lineCash);
+        upiGross = round2(upiGross + lineUpi);
+        sumCashU += cq;
+        sumUpiU += uq;
       });
+      document.getElementById('slSumCashU').textContent = sumCashU;
+      document.getElementById('slSumUpiU').textContent = sumUpiU;
+      document.getElementById('slSumTotU').textContent = sumCashU + sumUpiU;
+
       const disc = Math.max(0, round2(num(document.getElementById('slDisc').value)));
       const net = Math.max(0, round2(gross - disc));
       document.getElementById('slNet').value = net;
-      document.getElementById('slCash').value = net;
-      document.getElementById('slUpi').value = 0;
-      document.getElementById('slOther').value = 0;
+      if (!preservePayments) {
+        if (gross > 0 && disc > 0) {
+          const ratio = net / gross;
+          const autoCash = round2(cashGross * ratio);
+          const autoUpi = round2(net - autoCash);
+          document.getElementById('slCash').value = autoCash;
+          document.getElementById('slUpi').value = autoUpi;
+        } else {
+          document.getElementById('slCash').value = cashGross;
+          document.getElementById('slUpi').value = upiGross;
+        }
+        document.getElementById('slOther').value = 0;
+      }
     };
 
-    const addRow = () => {
+    const addRow = (item) => {
       const div = document.createElement('div');
-      div.className = 'line-item-row';
+      div.className = 'sale-line-row';
       const defaultPrice = state.data.recipes[0] ? state.data.recipes[0].sellingPrice : 169;
+      let initCashQ = 0, initUpiQ = 0;
+      if (item) {
+        if (item.cashQty !== undefined || item.upiQty !== undefined) {
+          initCashQ = num(item.cashQty);
+          initUpiQ = num(item.upiQty);
+        } else if (existing && existing.upiCollection > 0 && !existing.cashCollection) {
+          initUpiQ = num(item.qty);
+        } else {
+          initCashQ = num(item.qty);
+        }
+      }
       div.innerHTML = `
         <select class="sl-prod">${prodOpts || '<option value="Classic Tiramisu Cup">Classic Tiramisu Cup</option>'}</select>
-        <input type="number" min="1" class="sl-qty" value="1" placeholder="Qty" />
-        <input type="number" step="0.01" min="0" class="sl-price" value="${defaultPrice}" placeholder="Price" />
-        <input type="number" readonly class="sl-tot" value="${defaultPrice}" />
+        <input type="number" min="0" step="1" class="sl-cash-qty" value="${initCashQ}" placeholder="Cash Qty" title="Cash Sell Units" />
+        <input type="number" min="0" step="1" class="sl-upi-qty" value="${initUpiQ}" placeholder="Online Qty" title="Online / UPI Sell Units" />
+        <input type="number" step="0.01" min="0" class="sl-price" value="${item ? item.price : defaultPrice}" placeholder="Rate ₹" title="Rate per Unit" />
+        <input type="number" readonly class="sl-tot" value="${item ? item.total : 0}" />
         <button type="button" class="btn btn-danger btn-xs sl-rm">&#10005;</button>
       `;
-      div.querySelector('.sl-prod').onchange = (e) => {
+      const sel = div.querySelector('.sl-prod');
+      if (item && item.productName) {
+        if (!Array.from(sel.options).some(o => o.value === item.productName)) {
+          const opt = document.createElement('option');
+          opt.value = item.productName; opt.textContent = item.productName;
+          sel.appendChild(opt);
+        }
+        sel.value = item.productName;
+      }
+      sel.onchange = (e) => {
         const opt = e.target.selectedOptions[0];
         if (opt && opt.dataset.price) div.querySelector('.sl-price').value = opt.dataset.price;
-        recalc();
+        recalc(false);
       };
-      div.querySelector('.sl-qty').oninput = recalc;
-      div.querySelector('.sl-price').oninput = recalc;
-      div.querySelector('.sl-rm').onclick = () => { div.remove(); recalc(); };
+      div.querySelector('.sl-cash-qty').oninput = () => recalc(false);
+      div.querySelector('.sl-upi-qty').oninput = () => recalc(false);
+      div.querySelector('.sl-price').oninput = () => recalc(false);
+      div.querySelector('.sl-rm').onclick = () => { div.remove(); recalc(false); };
       box.appendChild(div);
-      recalc();
+      if (!item) recalc(false);
     };
-    addRow();
 
-    document.getElementById('addSlRowBtn').onclick = addRow;
-    document.getElementById('slDisc').oninput = recalc;
+    if (existing && existing.items && existing.items.length) {
+      existing.items.forEach(addRow);
+      recalc(true);
+    } else {
+      addRow();
+    }
+
+    document.getElementById('addSlRowBtn').onclick = () => addRow();
+    document.getElementById('slDisc').oninput = () => recalc(false);
     document.getElementById('slCancel').onclick = closeModal;
 
     document.getElementById('slSave').onclick = async () => {
       const date = document.getElementById('slDate').value;
       const items = [];
       let grossSales = 0;
-      box.querySelectorAll('.line-item-row').forEach(r => {
+      box.querySelectorAll('.sale-line-row').forEach(r => {
         const sel = r.querySelector('.sl-prod');
-        const qty = num(r.querySelector('.sl-qty').value);
+        const cashQty = Math.max(0, num(r.querySelector('.sl-cash-qty').value));
+        const upiQty = Math.max(0, num(r.querySelector('.sl-upi-qty').value));
+        const qty = round2(cashQty + upiQty);
         const price = num(r.querySelector('.sl-price').value);
         const total = round2(qty * price);
         const opt = sel.selectedOptions[0];
         const unitCost = opt && opt.dataset.cost ? num(opt.dataset.cost) : 0;
         if (qty > 0 && total >= 0) {
-          items.push({ productName: sel.value, qty, price, total, unitCost });
+          items.push({ productName: sel.value, cashQty, upiQty, qty, price, total, unitCost });
           grossSales = round2(grossSales + total);
         }
       });
@@ -2913,7 +3325,7 @@
       const upiCollection = round2(num(document.getElementById('slUpi').value));
       const otherCollection = round2(num(document.getElementById('slOther').value));
 
-      if (!date || !items.length || netSales <= 0) { showToast('Add at least one valid product.', 'error'); return; }
+      if (!date || !items.length || netSales <= 0) { showToast('Enter at least 1 Cash or Online unit with a valid rate.', 'error'); return; }
       const collected = round2(cashCollection + upiCollection + otherCollection);
       if (Math.abs(collected - netSales) > 0.01) {
         showToast(`Collections (${fmtMoney(collected)}) must equal Net Sales (${fmtMoney(netSales)}).`, 'error');
@@ -2921,18 +3333,29 @@
       }
 
       const now = new Date().toISOString();
-      const rec = {
-        id: uid('SAL'), date, items, grossSales, discount, returns: 0, netSales,
-        cashCollection, upiCollection, otherCollection,
-        customerRef: document.getElementById('slRef').value.trim(),
-        notes: document.getElementById('slNotes').value.trim(),
-        isHistorical: false, verified: true, createdAt: now, updatedAt: now
-      };
-      state.data.sales.push(rec);
-      logAudit('ADD', 'Sale', rec.id, `Recorded sale ${rec.id} for ${fmtMoney(netSales)} (Cash: ${fmtMoney(cashCollection)}, UPI: ${fmtMoney(upiCollection)})`, null, rec);
+      if (existing) {
+        const prev = { ...existing };
+        existing.date = date; existing.items = items; existing.grossSales = grossSales;
+        existing.discount = discount; existing.netSales = netSales;
+        existing.cashCollection = cashCollection; existing.upiCollection = upiCollection; existing.otherCollection = otherCollection;
+        existing.customerRef = document.getElementById('slRef').value.trim();
+        existing.notes = document.getElementById('slNotes').value.trim();
+        existing.updatedAt = now;
+        logAudit('EDIT', 'Sale', existing.id, `Updated sale ${existing.id} to ${fmtMoney(netSales)}`, prev, existing);
+      } else {
+        const rec = {
+          id: uid('SAL'), date, items, grossSales, discount, returns: 0, netSales,
+          cashCollection, upiCollection, otherCollection,
+          customerRef: document.getElementById('slRef').value.trim(),
+          notes: document.getElementById('slNotes').value.trim(),
+          isHistorical: false, verified: true, createdAt: now, updatedAt: now
+        };
+        state.data.sales.push(rec);
+        logAudit('ADD', 'Sale', rec.id, `Recorded sale ${rec.id} for ${fmtMoney(netSales)} (Cash: ${fmtMoney(cashCollection)}, UPI: ${fmtMoney(upiCollection)})`, null, rec);
+      }
       await persistData();
       closeModal();
-      showToast('Sale recorded.');
+      showToast(existing ? 'Sale updated & recalculated.' : 'Sale recorded.');
       renderCurrentView();
     };
   }
@@ -3039,7 +3462,10 @@
                   <td>${esc(e.paymentMode)}</td>
                   <td>${esc(e.billRef || '-')}</td>
                   <td class="num"><strong>${fmtMoney(e.amount)}</strong></td>
-                  <td><button class="btn btn-danger btn-xs del-bexp-btn" data-id="${esc(e.id)}">Del</button></td>
+                  <td style="white-space:nowrap">
+                    <button class="btn btn-outline btn-xs edit-bexp-btn" data-id="${esc(e.id)}">Edit</button>
+                    <button class="btn btn-danger btn-xs del-bexp-btn" data-id="${esc(e.id)}">Del</button>
+                  </td>
                 </tr>
               `).join('') : '<tr><td colspan="8" style="text-align:center" class="text-muted">No business expenses recorded yet.</td></tr>'}
             </tbody>
@@ -3048,44 +3474,13 @@
       </div>
     `;
 
-    document.getElementById('addBizExpBtn').onclick = () => {
-      const cats = state.settings.businessExpenseCategories;
-      openModal('Add Business Expense', `
-        <div class="form-grid">
-          <div class="form-group"><label>Date *</label><input type="date" id="beDate" value="${todayISO()}" /></div>
-          <div class="form-group"><label>Category *</label><select id="beCat">${cats.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('')}</select></div>
-          <div class="form-group"><label>Amount (₹) *</label><input type="number" step="0.01" min="0.01" id="beAmt" /></div>
-          <div class="form-group"><label>Payment Account *</label><select id="beMode"><option value="Cash">Cash</option><option value="UPI">UPI</option><option value="Bank">Bank</option></select></div>
-          <div class="form-group"><label>Bill Reference</label><input type="text" id="beRef" /></div>
-          <div class="form-group"><label>Classification</label><select id="beCap"><option value="false">Operating Expense (Affects P&amp;L)</option><option value="true">Capital Asset / Equipment (Excluded from OpEx)</option></select></div>
-          <div class="form-group span-full"><label>Description *</label><input type="text" id="beDesc" /></div>
-          <div class="form-group span-full"><label>Notes</label><textarea id="beNotes" rows="2"></textarea></div>
-        </div>`,
-        `<button class="btn btn-outline" id="beCancel">Cancel</button><button class="btn btn-primary" id="beSave">Save Expense</button>`
-      );
-      document.getElementById('beCancel').onclick = closeModal;
-      document.getElementById('beSave').onclick = async () => {
-        const date = document.getElementById('beDate').value;
-        const amount = round2(num(document.getElementById('beAmt').value));
-        const description = document.getElementById('beDesc').value.trim();
-        if (!date || amount <= 0 || !description) { showToast('Fill date, amount, and description.', 'error'); return; }
-        const now = new Date().toISOString();
-        const rec = {
-          id: uid('BEX'), date, category: document.getElementById('beCat').value, description, amount,
-          paymentMode: document.getElementById('beMode').value, account: document.getElementById('beMode').value,
-          billRef: document.getElementById('beRef').value.trim(),
-          isCapitalAsset: document.getElementById('beCap').value === 'true',
-          notes: document.getElementById('beNotes').value.trim(), createdAt: now, updatedAt: now
-        };
-        state.data.businessExpenses.push(rec);
-        logAudit('ADD', 'BusinessExpense', rec.id, `Added business expense: ${rec.category} ${fmtMoney(amount)}`, null, rec);
-        await persistData();
-        closeModal();
-        showToast('Business expense recorded.');
-        renderCurrentView();
+    document.getElementById('addBizExpBtn').onclick = () => openBusinessExpenseModal();
+    document.querySelectorAll('.edit-bexp-btn').forEach(btn => {
+      btn.onclick = () => {
+        const e = state.data.businessExpenses.find(x => x.id === btn.dataset.id);
+        if (e) openBusinessExpenseModal(e);
       };
-    };
-
+    });
     document.querySelectorAll('.del-bexp-btn').forEach(btn => {
       btn.onclick = () => {
         const e = state.data.businessExpenses.find(x => x.id === btn.dataset.id);
@@ -3101,6 +3496,58 @@
     });
   }
 
+  function openBusinessExpenseModal(existing) {
+    const cats = state.settings.businessExpenseCategories;
+    openModal(existing ? `Edit Business Expense (${existing.id})` : 'Add Business Expense', `
+      <div class="form-grid">
+        <div class="form-group"><label>Date *</label><input type="date" id="beDate" value="${esc(existing ? existing.date : todayISO())}" /></div>
+        <div class="form-group"><label>Category *</label><select id="beCat">${cats.map(c => `<option value="${esc(c)}" ${existing && existing.category === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
+        <div class="form-group"><label>Amount (₹) *</label><input type="number" step="0.01" min="0.01" id="beAmt" value="${existing ? existing.amount : ''}" /></div>
+        <div class="form-group"><label>Payment Account *</label><select id="beMode">
+          <option value="Cash" ${existing && existing.paymentMode === 'Cash' ? 'selected' : ''}>Cash</option>
+          <option value="UPI" ${existing && existing.paymentMode === 'UPI' ? 'selected' : ''}>UPI</option>
+          <option value="Bank" ${existing && existing.paymentMode === 'Bank' ? 'selected' : ''}>Bank</option>
+        </select></div>
+        <div class="form-group"><label>Bill Reference</label><input type="text" id="beRef" value="${esc(existing ? existing.billRef : '')}" /></div>
+        <div class="form-group"><label>Classification</label><select id="beCap">
+          <option value="false" ${existing && !existing.isCapitalAsset ? 'selected' : ''}>Operating Expense (Affects P&amp;L)</option>
+          <option value="true" ${existing && existing.isCapitalAsset ? 'selected' : ''}>Capital Asset / Equipment (Excluded from OpEx)</option>
+        </select></div>
+        <div class="form-group span-full"><label>Description *</label><input type="text" id="beDesc" value="${esc(existing ? existing.description : '')}" /></div>
+        <div class="form-group span-full"><label>Notes</label><textarea id="beNotes" rows="2">${esc(existing ? existing.notes : '')}</textarea></div>
+      </div>`,
+      `<button class="btn btn-outline" id="beCancel">Cancel</button><button class="btn btn-primary" id="beSave">${existing ? 'Update Expense' : 'Save Expense'}</button>`
+    );
+    document.getElementById('beCancel').onclick = closeModal;
+    document.getElementById('beSave').onclick = async () => {
+      const date = document.getElementById('beDate').value;
+      const amount = round2(num(document.getElementById('beAmt').value));
+      const description = document.getElementById('beDesc').value.trim();
+      if (!date || amount <= 0 || !description) { showToast('Fill date, amount, and description.', 'error'); return; }
+      const now = new Date().toISOString();
+      const payload = {
+        date, category: document.getElementById('beCat').value, description, amount,
+        paymentMode: document.getElementById('beMode').value, account: document.getElementById('beMode').value,
+        billRef: document.getElementById('beRef').value.trim(),
+        isCapitalAsset: document.getElementById('beCap').value === 'true',
+        notes: document.getElementById('beNotes').value.trim(), updatedAt: now
+      };
+      if (existing) {
+        const prev = { ...existing };
+        Object.assign(existing, payload);
+        logAudit('EDIT', 'BusinessExpense', existing.id, `Updated business expense to ${fmtMoney(amount)}`, prev, existing);
+      } else {
+        const rec = { id: uid('BEX'), ...payload, createdAt: now };
+        state.data.businessExpenses.push(rec);
+        logAudit('ADD', 'BusinessExpense', rec.id, `Added business expense: ${rec.category} ${fmtMoney(amount)}`, null, rec);
+      }
+      await persistData();
+      closeModal();
+      showToast(existing ? 'Business expense updated.' : 'Business expense recorded.');
+      renderCurrentView();
+    };
+  }
+
   // ---------------- 17. HOUSE & PERSONAL EXPENSES (STRICTLY SEPARATE) ----------------
   function renderHouseExpenses(el) {
     const curMonth = todayISO().slice(0, 7);
@@ -3109,7 +3556,6 @@
     const budget = num(state.settings.monthlyHouseBudget || 15000);
     const budgetPct = budget > 0 ? Math.min(100, Math.round((monthHouse / budget) * 100)) : 0;
 
-    // Category totals
     const catTotals = {};
     state.data.houseExpenses.forEach(h => { catTotals[h.category] = round2((catTotals[h.category] || 0) + num(h.amount)); });
 
@@ -3136,16 +3582,19 @@
             <table>
               <thead><tr><th>Date</th><th>Category</th><th>Description</th><th>Funding Source</th><th class="num">Amount</th><th>Actions</th></tr></thead>
               <tbody>
-                ${state.data.houseExpenses.slice().sort((a,b)=>b.date.localeCompare(a.date)).map(h => `
+                ${state.data.houseExpenses.length ? state.data.houseExpenses.slice().sort((a,b)=>b.date.localeCompare(a.date)).map(h => `
                   <tr>
                     <td style="white-space:nowrap">${fmtDate(h.date)}</td>
                     <td><span class="badge badge-purple">${esc(h.category)}</span></td>
                     <td>${esc(h.description)} ${h.isHistorical && !h.verified ? '<span class="badge badge-amber">Pending Verification</span>' : ''}</td>
                     <td>${h.paidFromBusiness ? `<span class="badge badge-blue">Business ${esc(h.businessAccount)} (Owner Withdrawal)</span>` : '<span class="badge badge-navy">Personal Funds</span>'}</td>
                     <td class="num"><strong>${fmtMoney(h.amount)}</strong></td>
-                    <td><button class="btn btn-danger btn-xs del-hexp-btn" data-id="${esc(h.id)}">Del</button></td>
+                    <td style="white-space:nowrap">
+                      <button class="btn btn-outline btn-xs edit-hexp-btn" data-id="${esc(h.id)}">Edit</button>
+                      <button class="btn btn-danger btn-xs del-hexp-btn" data-id="${esc(h.id)}">Del</button>
+                    </td>
                   </tr>
-                `).join('')}
+                `).join('') : '<tr><td colspan="6" style="text-align:center" class="text-muted">No house expenses recorded yet.</td></tr>'}
               </tbody>
             </table>
           </div>
@@ -3169,49 +3618,13 @@
       });
     }
 
-    document.getElementById('addHouseExpBtn').onclick = () => {
-      const cats = state.settings.houseExpenseCategories;
-      openModal('Add House / Personal Expense', `
-        <div class="form-grid">
-          <div class="form-group"><label>Date *</label><input type="date" id="heDate" value="${todayISO()}" /></div>
-          <div class="form-group"><label>Category *</label><select id="heCat">${cats.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('')}</select></div>
-          <div class="form-group"><label>Amount (₹) *</label><input type="number" step="0.01" min="0.01" id="heAmt" /></div>
-          <div class="form-group"><label>Paid From *</label><select id="heSource">
-            <option value="Personal">Personal Funds (No Business Account Impact)</option>
-            <option value="Cash">Business Cash (Auto-logs Owner Withdrawal)</option>
-            <option value="UPI">Business UPI (Auto-logs Owner Withdrawal)</option>
-            <option value="Bank">Business Bank (Auto-logs Owner Withdrawal)</option>
-          </select></div>
-          <div class="form-group span-full"><label>Description *</label><input type="text" id="heDesc" /></div>
-          <div class="form-group span-full"><label>Notes</label><textarea id="heNotes" rows="2"></textarea></div>
-        </div>`,
-        `<button class="btn btn-outline" id="heCancel">Cancel</button><button class="btn btn-primary" id="heSave">Save Personal Expense</button>`
-      );
-      document.getElementById('heCancel').onclick = closeModal;
-      document.getElementById('heSave').onclick = async () => {
-        const date = document.getElementById('heDate').value;
-        const amount = round2(num(document.getElementById('heAmt').value));
-        const description = document.getElementById('heDesc').value.trim();
-        const src = document.getElementById('heSource').value;
-        if (!date || amount <= 0 || !description) { showToast('Enter valid date, amount, and description.', 'error'); return; }
-        const now = new Date().toISOString();
-        const rec = {
-          id: uid('HSE'), date, category: document.getElementById('heCat').value, description, amount,
-          paymentMode: src === 'Personal' ? 'Personal Funds' : `Business ${src}`,
-          paidFromBusiness: src !== 'Personal',
-          businessAccount: src !== 'Personal' ? src : 'None',
-          notes: document.getElementById('heNotes').value.trim(),
-          isHistorical: false, verified: true, createdAt: now, updatedAt: now
-        };
-        state.data.houseExpenses.push(rec);
-        logAudit('ADD', 'HouseExpense', rec.id, `Added house expense ${fmtMoney(amount)} (${rec.paidFromBusiness ? 'via Business ' + rec.businessAccount + ' as Owner Withdrawal' : 'Personal Funds'})`, null, rec);
-        await persistData();
-        closeModal();
-        showToast('House expense saved (Business Net Profit unaffected).');
-        renderCurrentView();
+    document.getElementById('addHouseExpBtn').onclick = () => openHouseExpenseModal();
+    document.querySelectorAll('.edit-hexp-btn').forEach(btn => {
+      btn.onclick = () => {
+        const h = state.data.houseExpenses.find(x => x.id === btn.dataset.id);
+        if (h) openHouseExpenseModal(h);
       };
-    };
-
+    });
     document.querySelectorAll('.del-hexp-btn').forEach(btn => {
       btn.onclick = () => {
         const h = state.data.houseExpenses.find(x => x.id === btn.dataset.id);
@@ -3225,6 +3638,57 @@
         }, 'Delete');
       };
     });
+  }
+
+  function openHouseExpenseModal(existing) {
+    const cats = state.settings.houseExpenseCategories;
+    const curSrc = existing ? (existing.paidFromBusiness ? existing.businessAccount : 'Personal') : 'Personal';
+    openModal(existing ? `Edit House Expense (${existing.id})` : 'Add House / Personal Expense', `
+      <div class="form-grid">
+        <div class="form-group"><label>Date *</label><input type="date" id="heDate" value="${esc(existing ? existing.date : todayISO())}" /></div>
+        <div class="form-group"><label>Category *</label><select id="heCat">${cats.map(c => `<option value="${esc(c)}" ${existing && existing.category === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
+        <div class="form-group"><label>Amount (₹) *</label><input type="number" step="0.01" min="0.01" id="heAmt" value="${existing ? existing.amount : ''}" /></div>
+        <div class="form-group"><label>Paid From *</label><select id="heSource">
+          <option value="Personal" ${curSrc === 'Personal' ? 'selected' : ''}>Personal Funds (No Business Account Impact)</option>
+          <option value="Cash" ${curSrc === 'Cash' ? 'selected' : ''}>Business Cash (Auto-logs Owner Withdrawal)</option>
+          <option value="UPI" ${curSrc === 'UPI' ? 'selected' : ''}>Business UPI (Auto-logs Owner Withdrawal)</option>
+          <option value="Bank" ${curSrc === 'Bank' ? 'selected' : ''}>Business Bank (Auto-logs Owner Withdrawal)</option>
+        </select></div>
+        <div class="form-group span-full"><label>Description *</label><input type="text" id="heDesc" value="${esc(existing ? existing.description : '')}" /></div>
+        <div class="form-group span-full"><label>Notes</label><textarea id="heNotes" rows="2">${esc(existing ? existing.notes : '')}</textarea></div>
+      </div>`,
+      `<button class="btn btn-outline" id="heCancel">Cancel</button><button class="btn btn-primary" id="heSave">${existing ? 'Update Personal Expense' : 'Save Personal Expense'}</button>`
+    );
+    document.getElementById('heCancel').onclick = closeModal;
+    document.getElementById('heSave').onclick = async () => {
+      const date = document.getElementById('heDate').value;
+      const amount = round2(num(document.getElementById('heAmt').value));
+      const description = document.getElementById('heDesc').value.trim();
+      const src = document.getElementById('heSource').value;
+      if (!date || amount <= 0 || !description) { showToast('Enter valid date, amount, and description.', 'error'); return; }
+      const now = new Date().toISOString();
+      const payload = {
+        date, category: document.getElementById('heCat').value, description, amount,
+        paymentMode: src === 'Personal' ? 'Personal Funds' : `Business ${src}`,
+        paidFromBusiness: src !== 'Personal',
+        businessAccount: src !== 'Personal' ? src : 'None',
+        notes: document.getElementById('heNotes').value.trim(),
+        updatedAt: now
+      };
+      if (existing) {
+        const prev = { ...existing };
+        Object.assign(existing, payload);
+        logAudit('EDIT', 'HouseExpense', existing.id, `Updated house expense to ${fmtMoney(amount)}`, prev, existing);
+      } else {
+        const rec = { id: uid('HSE'), ...payload, isHistorical: false, verified: true, createdAt: now };
+        state.data.houseExpenses.push(rec);
+        logAudit('ADD', 'HouseExpense', rec.id, `Added house expense ${fmtMoney(amount)} (${rec.paidFromBusiness ? 'via Business ' + rec.businessAccount + ' as Owner Withdrawal' : 'Personal Funds'})`, null, rec);
+      }
+      await persistData();
+      closeModal();
+      showToast(existing ? 'House expense updated.' : 'House expense saved (Business Net Profit unaffected).');
+      renderCurrentView();
+    };
   }
 
   // ---------------- 18. PROFIT & LOSS STATEMENT ----------------
@@ -3387,7 +3851,7 @@
           <table>
             <thead><tr><th>Supplier</th><th>Contact</th><th>Materials</th><th class="num">Total Purchases</th><th class="num">Paid</th><th class="num">Outstanding</th><th>Actions</th></tr></thead>
             <tbody>
-              ${state.data.suppliers.map(s => {
+              ${state.data.suppliers.length ? state.data.suppliers.map(s => {
                 const purs = state.data.purchases.filter(p => p.supplierId === s.id);
                 const tot = round2(purs.reduce((a, p) => a + num(p.totalAmount), 0));
                 const paid = round2(purs.reduce((a, p) => a + num(p.paidAmount), 0));
@@ -3400,34 +3864,37 @@
                     <td class="num">${fmtMoney(tot)}</td>
                     <td class="num text-green">${fmtMoney(paid)}</td>
                     <td class="num ${out > 0 ? 'text-red' : ''}">${fmtMoney(out)}</td>
-                    <td><button class="btn btn-outline btn-xs sup-stmt-btn" data-id="${esc(s.id)}">Statement</button></td>
+                    <td style="white-space:nowrap">
+                      <button class="btn btn-outline btn-xs sup-stmt-btn" data-id="${esc(s.id)}">Statement</button>
+                      <button class="btn btn-outline btn-xs edit-sup-btn" data-id="${esc(s.id)}">Edit</button>
+                      <button class="btn btn-danger btn-xs del-sup-btn" data-id="${esc(s.id)}">Del</button>
+                    </td>
                   </tr>`;
-              }).join('')}
+              }).join('') : '<tr><td colspan="7" style="text-align:center" class="text-muted">No suppliers added yet.</td></tr>'}
             </tbody>
           </table>
         </div>
       </div>
     `;
-    document.getElementById('addSupBtn').onclick = () => {
-      openModal('Add Supplier', `
-        <div class="form-grid">
-          <div class="form-group"><label>Supplier Name *</label><input type="text" id="snName" /></div>
-          <div class="form-group"><label>Contact Info</label><input type="text" id="snCont" /></div>
-          <div class="form-group span-full"><label>Materials Supplied</label><input type="text" id="snMat" placeholder="e.g. Mascarpone, Cream" /></div>
-        </div>`,
-        `<button class="btn btn-outline" id="snCancel">Cancel</button><button class="btn btn-primary" id="snSave">Save Supplier</button>`
-      );
-      document.getElementById('snCancel').onclick = closeModal;
-      document.getElementById('snSave').onclick = async () => {
-        const name = document.getElementById('snName').value.trim();
-        if (!name) { showToast('Name required.', 'error'); return; }
-        state.data.suppliers.push({ id: uid('SUP'), name, contact: document.getElementById('snCont').value.trim(), materials: document.getElementById('snMat').value.trim(), notes: '' });
-        await persistData();
-        closeModal();
-        showToast('Supplier added.');
-        renderCurrentView();
+    document.getElementById('addSupBtn').onclick = () => openSupplierModal();
+    document.querySelectorAll('.edit-sup-btn').forEach(btn => {
+      btn.onclick = () => {
+        const s = state.data.suppliers.find(x => x.id === btn.dataset.id);
+        if (s) openSupplierModal(s);
       };
-    };
+    });
+    document.querySelectorAll('.del-sup-btn').forEach(btn => {
+      btn.onclick = () => {
+        const s = state.data.suppliers.find(x => x.id === btn.dataset.id);
+        if (!s) return;
+        confirmAction('Delete Supplier?', `Delete supplier <strong>${esc(s.name)}</strong>? Existing purchase invoices will remain intact.`, async () => {
+          state.data.suppliers = state.data.suppliers.filter(x => x.id !== s.id);
+          await persistData();
+          showToast('Supplier deleted.');
+          renderCurrentView();
+        }, 'Delete');
+      };
+    });
     document.querySelectorAll('.sup-stmt-btn').forEach(btn => {
       btn.onclick = () => {
         const s = state.data.suppliers.find(x => x.id === btn.dataset.id);
@@ -3442,6 +3909,34 @@
         document.getElementById('ssClose').onclick = closeModal;
       };
     });
+  }
+
+  function openSupplierModal(existing) {
+    openModal(existing ? `Edit Supplier (${existing.name})` : 'Add Supplier', `
+      <div class="form-grid">
+        <div class="form-group"><label>Supplier Name *</label><input type="text" id="snName" value="${esc(existing ? existing.name : '')}" /></div>
+        <div class="form-group"><label>Contact Info</label><input type="text" id="snCont" value="${esc(existing ? existing.contact : '')}" /></div>
+        <div class="form-group span-full"><label>Materials Supplied</label><input type="text" id="snMat" placeholder="e.g. Mascarpone, Cream" value="${esc(existing ? existing.materials : '')}" /></div>
+      </div>`,
+      `<button class="btn btn-outline" id="snCancel">Cancel</button><button class="btn btn-primary" id="snSave">${existing ? 'Update Supplier' : 'Save Supplier'}</button>`
+    );
+    document.getElementById('snCancel').onclick = closeModal;
+    document.getElementById('snSave').onclick = async () => {
+      const name = document.getElementById('snName').value.trim();
+      if (!name) { showToast('Name required.', 'error'); return; }
+      if (existing) {
+        existing.name = name;
+        existing.contact = document.getElementById('snCont').value.trim();
+        existing.materials = document.getElementById('snMat').value.trim();
+        state.data.purchases.forEach(p => { if (p.supplierId === existing.id) p.supplierName = name; });
+      } else {
+        state.data.suppliers.push({ id: uid('SUP'), name, contact: document.getElementById('snCont').value.trim(), materials: document.getElementById('snMat').value.trim(), notes: '' });
+      }
+      await persistData();
+      closeModal();
+      showToast(existing ? 'Supplier updated.' : 'Supplier added.');
+      renderCurrentView();
+    };
   }
 
   function renderCustomers(el) {
@@ -3467,6 +3962,7 @@
                   <td><span class="badge ${c.status === 'Delivered' ? 'badge-green' : 'badge-amber'}">${esc(c.status)}</span></td>
                   <td style="white-space:nowrap">
                     ${c.status !== 'Delivered' ? `<button class="btn btn-success btn-xs mark-del-btn" data-id="${esc(c.id)}">Deliver</button>` : ''}
+                    <button class="btn btn-outline btn-xs edit-cust-btn" data-id="${esc(c.id)}">Edit</button>
                     <button class="btn btn-danger btn-xs del-cust-btn" data-id="${esc(c.id)}">Del</button>
                   </td>
                 </tr>
@@ -3476,40 +3972,13 @@
         </div>
       </div>
     `;
-    document.getElementById('addCustBtn').onclick = () => {
-      openModal('Add Customer Order', `
-        <div class="form-grid">
-          <div class="form-group"><label>Order Date *</label><input type="date" id="coDate" value="${todayISO()}" /></div>
-          <div class="form-group"><label>Customer Name *</label><input type="text" id="coName" /></div>
-          <div class="form-group"><label>Contact Number</label><input type="text" id="coPhone" /></div>
-          <div class="form-group"><label>Product *</label><input type="text" id="coProd" value="${state.data.recipes[0] ? esc(state.data.recipes[0].productName) : 'Classic Tiramisu Cup'}" /></div>
-          <div class="form-group"><label>Quantity *</label><input type="number" min="1" id="coQty" value="2" /></div>
-          <div class="form-group"><label>Total Amount (₹) *</label><input type="number" step="0.01" id="coTot" value="338" /></div>
-          <div class="form-group"><label>Advance Paid (₹)</label><input type="number" step="0.01" id="coAdv" value="0" /></div>
-          <div class="form-group"><label>Delivery Status</label><select id="coStat"><option value="Pending">Pending</option><option value="Preparing">Preparing</option><option value="Delivered">Delivered</option></select></div>
-        </div>`,
-        `<button class="btn btn-outline" id="coCancel">Cancel</button><button class="btn btn-primary" id="coSave">Save Order</button>`
-      );
-      document.getElementById('coCancel').onclick = closeModal;
-      document.getElementById('coSave').onclick = async () => {
-        const name = document.getElementById('coName').value.trim();
-        const totalAmount = round2(num(document.getElementById('coTot').value));
-        const advanceAmount = round2(num(document.getElementById('coAdv').value));
-        if (!name || totalAmount <= 0) { showToast('Enter customer name and total amount.', 'error'); return; }
-        state.data.customers.push({
-          id: uid('ORD'), date: document.getElementById('coDate').value, name,
-          contact: document.getElementById('coPhone').value.trim(),
-          product: document.getElementById('coProd').value.trim(),
-          qty: num(document.getElementById('coQty').value),
-          totalAmount, advanceAmount, pendingAmount: Math.max(0, round2(totalAmount - advanceAmount)),
-          status: document.getElementById('coStat').value
-        });
-        await persistData();
-        closeModal();
-        showToast('Order saved.');
-        renderCurrentView();
+    document.getElementById('addCustBtn').onclick = () => openCustomerModal();
+    document.querySelectorAll('.edit-cust-btn').forEach(btn => {
+      btn.onclick = () => {
+        const c = state.data.customers.find(x => x.id === btn.dataset.id);
+        if (c) openCustomerModal(c);
       };
-    };
+    });
     document.querySelectorAll('.mark-del-btn').forEach(btn => {
       btn.onclick = async () => {
         const c = state.data.customers.find(x => x.id === btn.dataset.id);
@@ -3517,13 +3986,58 @@
       };
     });
     document.querySelectorAll('.del-cust-btn').forEach(btn => {
-      btn.onclick = async () => {
-        state.data.customers = state.data.customers.filter(x => x.id !== btn.dataset.id);
-        await persistData();
-        showToast('Order deleted.');
-        renderCurrentView();
+      btn.onclick = () => {
+        const c = state.data.customers.find(x => x.id === btn.dataset.id);
+        if (!c) return;
+        confirmAction('Delete Order?', `Delete order for <strong>${esc(c.name)}</strong>?`, async () => {
+          state.data.customers = state.data.customers.filter(x => x.id !== c.id);
+          await persistData();
+          showToast('Order deleted.');
+          renderCurrentView();
+        }, 'Delete');
       };
     });
+  }
+
+  function openCustomerModal(existing) {
+    openModal(existing ? `Edit Customer Order (${existing.name})` : 'Add Customer Order', `
+      <div class="form-grid">
+        <div class="form-group"><label>Order Date *</label><input type="date" id="coDate" value="${esc(existing ? existing.date : todayISO())}" /></div>
+        <div class="form-group"><label>Customer Name *</label><input type="text" id="coName" value="${esc(existing ? existing.name : '')}" /></div>
+        <div class="form-group"><label>Contact Number</label><input type="text" id="coPhone" value="${esc(existing ? existing.contact : '')}" /></div>
+        <div class="form-group"><label>Product *</label><input type="text" id="coProd" value="${esc(existing ? existing.product : (state.data.recipes[0] ? state.data.recipes[0].productName : 'Classic Tiramisu Cup'))}" /></div>
+        <div class="form-group"><label>Quantity *</label><input type="number" min="1" id="coQty" value="${existing ? existing.qty : 2}" /></div>
+        <div class="form-group"><label>Total Amount (₹) *</label><input type="number" step="0.01" id="coTot" value="${existing ? existing.totalAmount : 338}" /></div>
+        <div class="form-group"><label>Advance Paid (₹)</label><input type="number" step="0.01" id="coAdv" value="${existing ? existing.advanceAmount : 0}" /></div>
+        <div class="form-group"><label>Delivery Status</label><select id="coStat">
+          <option value="Pending" ${existing && existing.status === 'Pending' ? 'selected' : ''}>Pending</option>
+          <option value="Preparing" ${existing && existing.status === 'Preparing' ? 'selected' : ''}>Preparing</option>
+          <option value="Delivered" ${existing && existing.status === 'Delivered' ? 'selected' : ''}>Delivered</option>
+        </select></div>
+      </div>`,
+      `<button class="btn btn-outline" id="coCancel">Cancel</button><button class="btn btn-primary" id="coSave">${existing ? 'Update Order' : 'Save Order'}</button>`
+    );
+    document.getElementById('coCancel').onclick = closeModal;
+    document.getElementById('coSave').onclick = async () => {
+      const name = document.getElementById('coName').value.trim();
+      const totalAmount = round2(num(document.getElementById('coTot').value));
+      const advanceAmount = round2(num(document.getElementById('coAdv').value));
+      if (!name || totalAmount <= 0) { showToast('Enter customer name and total amount.', 'error'); return; }
+      const payload = {
+        date: document.getElementById('coDate').value, name,
+        contact: document.getElementById('coPhone').value.trim(),
+        product: document.getElementById('coProd').value.trim(),
+        qty: num(document.getElementById('coQty').value),
+        totalAmount, advanceAmount, pendingAmount: Math.max(0, round2(totalAmount - advanceAmount)),
+        status: document.getElementById('coStat').value
+      };
+      if (existing) Object.assign(existing, payload);
+      else state.data.customers.push({ id: uid('ORD'), ...payload });
+      await persistData();
+      closeModal();
+      showToast(existing ? 'Order updated.' : 'Order saved.');
+      renderCurrentView();
+    };
   }
 
   // ---------------- 21. BUSINESS ANALYTICS ----------------
