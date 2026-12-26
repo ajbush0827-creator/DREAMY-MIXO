@@ -2154,20 +2154,21 @@
   }
 
   function openManualTxnModal(existing) {
+    const isEdit = Boolean(existing && existing.id);
     const categories = ['Other Income','Cash Collection','UPI Collection','Bank Deposit','Bank Withdrawal','Internal Transfer','Owner Capital Introduced','Owner Withdrawal','Supplier Payment','Refund','Sales Income','Business Expense'];
     openModal(
-      existing ? `Edit Transaction (${existing.id})` : 'Add Manual Ledger Transaction',
+      isEdit ? `Edit Transaction (${existing.id})` : (existing && existing.category ? `Add ${existing.category}` : 'Add Manual Ledger Transaction'),
       `<form id="manualTxnForm" class="form-grid">
-        <div class="form-group"><label>Date *</label><input type="date" id="mtDate" required value="${esc(existing ? existing.date : todayISO())}" /></div>
+        <div class="form-group"><label>Date *</label><input type="date" id="mtDate" required value="${esc(existing && existing.date ? existing.date : todayISO())}" /></div>
         <div class="form-group"><label>Category *</label><select id="mtCat">${categories.map(c => `<option value="${esc(c)}" ${existing && existing.category === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
-        <div class="form-group"><label>Amount (₹) *</label><input type="number" step="0.01" min="0.01" id="mtAmt" required value="${existing ? existing.amount : ''}" /></div>
+        <div class="form-group"><label>Amount (₹) *</label><input type="number" step="0.01" min="0.01" id="mtAmt" required value="${existing && existing.amount ? existing.amount : ''}" /></div>
         <div class="form-group"><label>Account *</label><select id="mtAcct"><option value="Cash" ${existing && existing.account==='Cash'?'selected':''}>Cash</option><option value="Bank" ${existing && existing.account==='Bank'?'selected':''}>Bank</option><option value="UPI" ${existing && existing.account==='UPI'?'selected':''}>UPI</option></select></div>
         <div class="form-group" id="mtToAcctWrap" style="display:${existing && existing.category === 'Internal Transfer' ? 'flex' : 'none'}"><label>To Account (Transfer)</label><select id="mtToAcct"><option value="Bank" ${existing && existing.toAccount==='Bank'?'selected':''}>Bank</option><option value="Cash" ${existing && existing.toAccount==='Cash'?'selected':''}>Cash</option><option value="UPI" ${existing && existing.toAccount==='UPI'?'selected':''}>UPI</option></select></div>
-        <div class="form-group"><label>Reference No</label><input type="text" id="mtRef" value="${esc(existing ? existing.refNo : '')}" /></div>
-        <div class="form-group span-full"><label>Description *</label><input type="text" id="mtDesc" required value="${esc(existing ? existing.description : '')}" /></div>
-        <div class="form-group span-full"><label>Notes</label><textarea id="mtNotes" rows="2">${esc(existing ? existing.notes : '')}</textarea></div>
+        <div class="form-group"><label>Reference No</label><input type="text" id="mtRef" value="${esc(existing && existing.refNo ? existing.refNo : '')}" /></div>
+        <div class="form-group span-full"><label>Description *</label><input type="text" id="mtDesc" required value="${esc(existing && existing.description ? existing.description : '')}" /></div>
+        <div class="form-group span-full"><label>Notes</label><textarea id="mtNotes" rows="2">${esc(existing && existing.notes ? existing.notes : '')}</textarea></div>
       </form>`,
-      `<button class="btn btn-outline" id="mtCancelBtn">Cancel</button><button class="btn btn-primary" id="mtSaveBtn">${existing ? 'Update Transaction' : 'Save Transaction'}</button>`
+      `<button class="btn btn-outline" id="mtCancelBtn">Cancel</button><button class="btn btn-primary" id="mtSaveBtn">${isEdit ? 'Update Transaction' : 'Save Transaction'}</button>`
     );
     document.getElementById('mtCat').onchange = (e) => {
       document.getElementById('mtToAcctWrap').style.display = e.target.value === 'Internal Transfer' ? 'flex' : 'none';
@@ -2187,7 +2188,7 @@
       if (category === 'Internal Transfer' && account === toAccount) { showToast('Source and destination accounts must differ.', 'error'); return; }
 
       const now = new Date().toISOString();
-      if (existing) {
+      if (isEdit) {
         const prev = { ...existing };
         existing.date = date; existing.category = category; existing.amount = amount;
         existing.account = account; existing.paymentMode = account; existing.toAccount = toAccount;
@@ -2203,7 +2204,7 @@
       }
       await persistData();
       closeModal();
-      showToast(existing ? 'Transaction updated & recalculated.' : 'Transaction saved.');
+      showToast(isEdit ? 'Transaction updated & recalculated.' : 'Transaction saved.');
       renderCurrentView();
     };
   }
