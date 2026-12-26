@@ -897,6 +897,7 @@
   }
 
   async function persistData() {
+    rebuildSystemLedger();
     safeLSSet(LS_SETTINGS_KEY, JSON.stringify(state.settings));
     safeLSSet(LS_FALLBACK_DATA_KEY, JSON.stringify(state.data));
     try {
@@ -2158,7 +2159,7 @@
     const categories = ['Other Income','Cash Collection','UPI Collection','Bank Deposit','Bank Withdrawal','Internal Transfer','Owner Capital Introduced','Owner Withdrawal','Supplier Payment','Refund','Sales Income','Business Expense'];
     openModal(
       isEdit ? `Edit Transaction (${existing.id})` : (existing && existing.category ? `Add ${existing.category}` : 'Add Manual Ledger Transaction'),
-      `<form id="manualTxnForm" class="form-grid">
+      `<div id="manualTxnForm" class="form-grid">
         <div class="form-group"><label>Date *</label><input type="date" id="mtDate" required value="${esc(existing && existing.date ? existing.date : todayISO())}" /></div>
         <div class="form-group"><label>Category *</label><select id="mtCat">${categories.map(c => `<option value="${esc(c)}" ${existing && existing.category === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
         <div class="form-group"><label>Amount (₹) *</label><input type="number" step="0.01" min="0.01" id="mtAmt" required value="${existing && existing.amount ? existing.amount : ''}" /></div>
@@ -2167,7 +2168,7 @@
         <div class="form-group"><label>Reference No</label><input type="text" id="mtRef" value="${esc(existing && existing.refNo ? existing.refNo : '')}" /></div>
         <div class="form-group span-full"><label>Description *</label><input type="text" id="mtDesc" required value="${esc(existing && existing.description ? existing.description : '')}" /></div>
         <div class="form-group span-full"><label>Notes</label><textarea id="mtNotes" rows="2">${esc(existing && existing.notes ? existing.notes : '')}</textarea></div>
-      </form>`,
+      </div>`,
       `<button class="btn btn-outline" id="mtCancelBtn">Cancel</button><button class="btn btn-primary" id="mtSaveBtn">${isEdit ? 'Update Transaction' : 'Save Transaction'}</button>`
     );
     document.getElementById('mtCat').onchange = (e) => {
@@ -4358,6 +4359,8 @@
               state.data.suppliers = mergeArr(state.data.suppliers, parsed.data.suppliers);
               state.data.customers = mergeArr(state.data.customers, parsed.data.customers);
               state.data.recipes = mergeArr(state.data.recipes, parsed.data.recipes);
+              state.data.transactions = mergeArr(state.data.transactions, (parsed.data.transactions || []).filter(t => t.sourceType === 'manual' || t.sourceType === 'supplier_payment'));
+              state.data.cupWastageLog = mergeArr(state.data.cupWastageLog || [], parsed.data.cupWastageLog || []);
               logAudit('RESTORE', 'System', 'MERGE', `Merged backup from ${parsed.backupDate} (${dupCount} duplicates skipped)`);
               await persistData();
               showToast('Backup merged successfully.');
